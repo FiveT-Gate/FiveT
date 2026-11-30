@@ -31,6 +31,8 @@ protocol MaxBackend: AnyObject {
 
     func protocolName(_ p: String) -> String
     func installState() -> WindscribeMax.Install
+    /// Asking its command line may start the window app: only ask while it runs (a status poll must never open it).
+    var appRunning: Bool { get }
     /// The locations, and whether they came from a download rather than the list built into FiveT.
     func catalog() async -> (countries: [WindscribeCountry], downloaded: Bool)
     func downloadCatalog() async throws -> [WindscribeCountry]
@@ -91,6 +93,9 @@ final class WindscribeBackend: MaxBackend {
         default: return p
         }
     }
+
+    // `windscribe-cli status` starts the Windscribe window app when it is not running (seen 2026-11-30).
+    var appRunning: Bool { NSWorkspace.shared.runningApplications.contains { $0.bundleURL?.lastPathComponent == "Windscribe.app" } }
 
     func installState() -> WindscribeMax.Install {
         WindscribeCLI.path != nil ? .ready : (WindscribeCLI.appInstalled ? .noCLI : .notInstalled)
@@ -172,6 +177,8 @@ final class ExpressBackend: MaxBackend {
         default: return p
         }
     }
+
+    var appRunning: Bool { true }   // its status commands never start the window app
 
     func installState() -> WindscribeMax.Install {
         ExpressVPNCLI.path != nil ? .ready : (ExpressVPNCLI.appInstalled ? .noCLI : .notInstalled)

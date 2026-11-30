@@ -10,8 +10,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-OFV_VERSION=1.24.1
-OFV_SHA256=c40d33acd97b89c2e943bfd839c19b69e5a7a5997052e2fc9a595602745c0465
+OFV_VERSION=1.24.2
+OFV_SHA256=9e773c773bdb1d44b2d54215e43573adcca1685ed0e63e58177bf52e16cbf7e5
 OFV_URL=https://github.com/adrienverge/openfortivpn/archive/refs/tags/v$OFV_VERSION.tar.gz
 # 3.5 is OpenSSL's long-term-support line (security fixes until April 2030).
 SSL_VERSION=3.5.9

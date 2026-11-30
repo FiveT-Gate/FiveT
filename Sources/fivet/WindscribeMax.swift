@@ -357,6 +357,8 @@ final class WindscribeMax: ObservableObject {
     func refresh() async {
         detect()
         guard install == .ready else { return }
+        // Asking a closed Windscribe opens its window: no news instead (Connect starts it on purpose).
+        guard backend.appRunning else { if status != nil { status = nil }; return }
         let (s, text) = await backend.status()
         if backend.isBusyAnswer(text) { return }   // our own connect or scan is using the command line: no news, not "no answer"
         // Windscribe misses an answer now and then while it connects or disconnects: only a third miss in a

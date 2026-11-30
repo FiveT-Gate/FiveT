@@ -57,6 +57,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshIcon() }
             .store(in: &cancellables)
+        // A built-in VPN (Windscribe, Express) connecting or ending is not a `vpn` session: its status drives the icon.
+        MainActor.assumeIsolated {
+            Publishers.MergeMany(WindscribeMax.all.map { $0.$status.map { $0?.isConnected == true }.removeDuplicates() })
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.refreshIcon() }
+                .store(in: &cancellables)
+        }
         // MCP server for AI assistants: follows the switch in Settings → General → MCP.
         store.$mcpEnabled
             .receive(on: DispatchQueue.main)
@@ -389,6 +396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let busy = scanning ? nil : all.first { ($0.phase == .connecting && !resting($0)) || $0.phase == .disconnecting }
         let offline = all.first(where: resting)
         let up = all.filter { $0.phase == .connected }.compactMap(\.connectionName)
+            + MainActor.assumeIsolated { WindscribeMax.all.filter(\.connected).map { $0.backend.menuName } }
         if busy == nil { animTimer?.invalidate(); animTimer = nil }
         button.contentTintColor = nil
         var title = ""
