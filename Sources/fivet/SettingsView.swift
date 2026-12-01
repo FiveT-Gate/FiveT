@@ -39,12 +39,12 @@ private struct DisclosureHeader: View {
     }
 }
 
-/// `connections` is the Forti tab (FortiGate connections); OpenVPN connections have their own, the VPN tab.
+/// `connections` lists every connection: Forti (FortiGate), VPNs (OpenVPN, V2Ray, Outline) and the built-in services.
 enum SettingsTab: Hashable, CaseIterable {
-    case connections, openvpn, sso, general
+    case connections, sso, general
 
-    /// The tab that lists `c`: OpenVPN and V2Ray are on the VPN tab.
-    static func of(_ c: Connection) -> SettingsTab { c.isOtherVPN ? .openvpn : .connections }
+    /// The tab that lists `c`.
+    static func of(_ c: Connection) -> SettingsTab { .connections }
 }
 
 final class SettingsRouter: ObservableObject {
@@ -117,8 +117,7 @@ struct SettingsPage: View {
     var body: some View {
         Group {
             switch tab {
-            case .connections: ConnectionsTab(kind: .fortinet)
-            case .openvpn: ConnectionsTab(kind: .openvpn)
+            case .connections: ConnectionsTab()
             case .sso: SSOTab()
             case .general: GeneralTab()
             }
@@ -130,7 +129,6 @@ struct SettingsPage: View {
 
 // MARK: - Connections
 
-/// The connections of one tab: Forti (FortiGate) or VPN (OpenVPN and V2Ray).
 /// The face of a square button (+, −, import): a symbol, no text. Apple's HIG asks for about 10 pt of padding between an
 /// image button's symbol and its edges, because the edges are the click target: 14 pt symbol, 32 × 28 pt target.
 /// Lights up under the pointer, and `SquareButtonStyle` darkens it while it is pressed (the HIG wants a press state).
@@ -156,9 +154,9 @@ private struct SquareButtonStyle: ButtonStyle {
     }
 }
 
+/// The Connections tab: one list with Smart Connect on top, then the Forti connections, My VPNs (OpenVPN, V2Ray, Outline)
+/// and the built-in services.
 struct ConnectionsTab: View {
-    /// .fortinet for the Forti tab; anything else for the VPN tab.
-    let kind: VPNKind
     @ObservedObject var store = ConnectionStore.shared
     @ObservedObject var vpn = VPNManager.shared
     @ViewState private var selection: UUID?
@@ -172,12 +170,11 @@ struct ConnectionsTab: View {
     @ViewState private var hasOutline = false
     @ViewState private var importing = false
 
-    private var isVPNTab: Bool { kind != .fortinet }
     /// The rows that are not saved connections: Smart Connect and the built-in services.
-    private static func isBuiltInRow(_ id: UUID) -> Bool { id == SmartConnect.rowID || WindscribeMax.rowIDs.contains(id) }
-    private var listTab: SettingsTab { isVPNTab ? .openvpn : .connections }
+    private static func isBuiltInRow(_ id: UUID) -> Bool { id == SmartConnect.rowID || id == NetBird.rowID || WindscribeMax.rowIDs.contains(id) }
+    private var listTab: SettingsTab { .connections }
 
-    private var shown: [Connection] { store.connections.filter { $0.isOtherVPN == isVPNTab } }
+    private var shown: [Connection] { store.connections }
 
     private func remove(_ c: Connection) {
         if vpn.status(for: c.id) != nil { vpn.disconnect(id: c.id) }
@@ -344,7 +341,7 @@ struct ConnectionsTab: View {
         HStack {
             Circle().fill(dotColor(c)).frame(width: 8, height: 8)
             Text(c.name.isEmpty ? "Untitled" : c.name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-            if isVPNTab {
+            if c.isOtherVPN {
                 Text(c.isV2Ray ? V2RayConfig.kindLabel(c) : "OpenVPN").font(.subheadline).foregroundStyle(.secondary).fixedSize()
             }
         }
@@ -357,22 +354,20 @@ struct ConnectionsTab: View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
                 List(selection: $selection) {
-                    if isVPNTab {
-                        // Smart Connect heads the list, above My VPNs: a built-in row, never saved, so it cannot be removed.
-                        SmartConnectRow().listRowSeparator(.hidden).tag(SmartConnect.rowID)
-                        // Headers are plain rows, not Section headers: a List pins the first Section header to the top
-                        // and draws a line under it, which "Built in" (further down) never had.
-                        if !shown.isEmpty { sidebarHeader("My VPNs").padding(.top, 12); ForEach(shown) { row($0) } }
-                        // Built in: not a saved connection, so it is always here and cannot be removed.
-                        sidebarHeader("Built in").padding(.top, 12)
-                        ForEach(WindscribeMax.all, id: \.rowID) { WindscribeMaxRow(m: $0).listRowSeparator(.hidden).tag($0.rowID) }
-                    } else {
-                        ForEach(shown) { row($0) }
-                    }
+                    // Smart Connect heads the list: a built-in row, never saved, so it cannot be removed.
+                    SmartConnectRow().listRowSeparator(.hidden).tag(SmartConnect.rowID)
+                    // Headers are plain rows, not Section headers: a List pins the first Section header to the top
+                    // and draws a line under it, which "Built in" (further down) never had.
+                    let forti = shown.filter { !$0.isOtherVPN }, vpns = shown.filter(\.isOtherVPN)
+                    if !forti.isEmpty { sidebarHeader("Forti").padding(.top, 12); ForEach(forti) { row($0) } }
+                    if !vpns.isEmpty { sidebarHeader("My VPNs").padding(.top, 12); ForEach(vpns) { row($0) } }
+                    // Built in: not a saved connection, so it is always here and cannot be removed.
+                    sidebarHeader("Built in").padding(.top, 12)
+                    ForEach(WindscribeMax.all, id: \.rowID) { WindscribeMaxRow(m: $0).listRowSeparator(.hidden).tag($0.rowID) }
+                    NetBirdRow(nb: NetBird.shared).listRowSeparator(.hidden).tag(NetBird.rowID)
                 }
-                .onPasteCommand(of: [.plainText, .fileURL]) { _ in if isVPNTab { pasteFromClipboard() } }
+                .onPasteCommand(of: [.plainText, .fileURL]) { _ in pasteFromClipboard() }
                 .onAppear {
-                    guard isVPNTab else { return }   // only the VPN tab's + menu reads these
                     hasOpenVPNConnectProfiles = !OpenVPNProfile.openVPNConnectProfiles().isEmpty
                     hasOutline = OutlineApp.installed
                 }
@@ -380,51 +375,41 @@ struct ConnectionsTab: View {
                 // Square buttons (Apple HIG): symbols only, one size, in one row under the list they act on (as in Finder
                 // and Mail's sidebars): + adds, − removes the selected one, the last one imports.
                 HStack(spacing: 0) {
-                    if isVPNTab {
-                        // A VPN connection is its profile or link: there is nothing to fill in without one.
-                        Menu {
-                            Button("Add from File…") { chooseFiles() }
-                            Button("Paste Links, Keys or Subscription") { pasteFromClipboard() }
-                            Divider()
-                            Button("From Outline on this Mac") { importOutline() }
-                                .disabled(!hasOutline)
-                            Button("From OpenVPN Connect on this Mac") {
-                                show(VPNImport.addOpenVPN(OpenVPNProfile.openVPNConnectProfiles(), from: "OpenVPN Connect",
-                                                          names: OpenVPNProfile.openVPNConnectNames()),
-                                     title: "Import OpenVPN Profile")
-                            }
-                            .disabled(!hasOpenVPNConnectProfiles)
-                        } label: { SquareButtonLabel(symbol: importing ? "ellipsis" : "plus") }
-                        .menuStyle(.button)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .disabled(importing)
-                        .help("Add a VPN: an OpenVPN profile, V2Ray links, an Outline key or a subscription, or the servers of Outline or OpenVPN Connect. You can also drop files or links on this tab, or paste them with ⌘V.")
-                    } else {
-                        Button {
+                    Menu {
+                        Button("New Forti Connection") {
                             let c = store.add()
                             selection = c.id
-                        } label: { SquareButtonLabel(symbol: "plus") }
-                        .help("Add a connection")
-                    }
+                        }
+                        Divider()
+                        // A VPN connection is its profile or link: there is nothing to fill in without one.
+                        Button("Add VPN from File…") { chooseFiles() }
+                        Button("Paste VPN Links, Keys or Subscription") { pasteFromClipboard() }
+                        Divider()
+                        Button("From Outline on this Mac") { importOutline() }
+                            .disabled(!hasOutline)
+                        Button("From OpenVPN Connect on this Mac") {
+                            show(VPNImport.addOpenVPN(OpenVPNProfile.openVPNConnectProfiles(), from: "OpenVPN Connect",
+                                                      names: OpenVPNProfile.openVPNConnectNames()),
+                                 title: "Import OpenVPN Profile")
+                        }
+                        .disabled(!hasOpenVPNConnectProfiles)
+                        Divider()
+                        Button("From FortiClient on this Mac") {
+                            importFortiClient { try FortiClientImport.readLocalStore() }
+                        }
+                        .disabled(!FortiClientImport.localStoreExists)
+                        Button("From a FortiClient Backup File…") { importFromFile() }
+                    } label: { SquareButtonLabel(symbol: importing ? "ellipsis" : "plus") }
+                    .menuStyle(.button)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .disabled(importing)
+                    .help("Add a Forti connection, or a VPN: an OpenVPN profile, V2Ray links, an Outline key or a subscription, or import from FortiClient, Outline or OpenVPN Connect. You can also drop VPN files or links on this tab, or paste them with ⌘V.")
                     Button {
                         if let s = selection { pendingRemoval = store.connection(id: s) }
                     } label: { SquareButtonLabel(symbol: "minus") }
                     .disabled(selection == nil || selection.map(Self.isBuiltInRow) == true)
                     .help(selection.map(Self.isBuiltInRow) == true ? "Built in: it cannot be removed" : "Remove the selected connection")
-                    if !isVPNTab {
-                        Menu {
-                            Button("From FortiClient on this Mac") {
-                                importFortiClient { try FortiClientImport.readLocalStore() }
-                            }
-                            .disabled(!FortiClientImport.localStoreExists)
-                            Button("From a FortiClient backup file…") { importFromFile() }
-                        } label: { SquareButtonLabel(symbol: "square.and.arrow.down") }
-                        .menuStyle(.button)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .help("Import connections from FortiClient: names, gateways and user names (passwords are never included)")
-                    }
                 }
                 .buttonStyle(SquareButtonStyle())
                 .padding(.horizontal, 8).padding(.vertical, 4)
@@ -449,9 +434,11 @@ struct ConnectionsTab: View {
 
             Divider()
 
-            if isVPNTab, selection == SmartConnect.rowID {
+            if selection == SmartConnect.rowID {
                 SmartConnectTab()
-            } else if isVPNTab, let service = WindscribeMax.service(for: selection) {
+            } else if selection == NetBird.rowID {
+                NetBirdPanel(nb: NetBird.shared)
+            } else if let service = WindscribeMax.service(for: selection) {
                 WindscribeMaxPanel(m: service)
             } else if let id = selection, shown.contains(where: { $0.id == id }) {
                 // A fresh form per connection: a password revealed with Touch ID for one connection
@@ -459,9 +446,7 @@ struct ConnectionsTab: View {
                 ConnectionForm(connection: store.binding(for: id))
                     .id(id)
             } else {
-                Text(!shown.isEmpty ? (isVPNTab ? "Select a connection, or drop more VPN configs here." : "Select a connection.")
-                     : isVPNTab ? "Press + to add a VPN: an OpenVPN profile (.ovpn), V2Ray links (vless://, vmess://, trojan://, hysteria2://), an Outline key (ss:// or ssconf://) or a subscription, or the servers of Outline or OpenVPN Connect on this Mac.\n\nOr drop files or links here, or paste them with ⌘V."
-                     : "Press + to add a connection, or import yours from FortiClient with the import button.")
+                Text("Select a connection, or press + to add a Forti connection or a VPN: an OpenVPN profile (.ovpn), V2Ray links (vless://, vmess://, trojan://, hysteria2://), an Outline key (ss:// or ssconf://) or a subscription.\n\nOr drop VPN files or links here, or paste them with ⌘V.")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 380)
@@ -471,13 +456,13 @@ struct ConnectionsTab: View {
         .onAppear {
             if selection == nil {
                 let kept = SettingsRouter.shared.picked[listTab]
-                selection = shown.contains(where: { $0.id == kept }) || (isVPNTab && kept.map(Self.isBuiltInRow) == true) ? kept : shown.first?.id
+                selection = shown.contains(where: { $0.id == kept }) || kept.map(Self.isBuiltInRow) == true ? kept : shown.first?.id ?? SmartConnect.rowID
             }
         }
         .onChange(of: selection) { SettingsRouter.shared.picked[listTab] = $0 }
-        .onDrop(of: isVPNTab ? [.fileURL, .plainText, .url] : [], isTargeted: $dropTargeted) { dropped($0) }
+        .onDrop(of: [.fileURL, .plainText, .url], isTargeted: $dropTargeted) { dropped($0) }
         .overlay {
-            if dropTargeted && isVPNTab {
+            if dropTargeted {
                 RoundedRectangle(cornerRadius: 10).stroke(Color.accentColor, lineWidth: 3).padding(2)
                     .overlay(Text("Drop VPN configs to add them").font(.headline).padding(8)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8)))

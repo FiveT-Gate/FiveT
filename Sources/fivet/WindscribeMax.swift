@@ -383,7 +383,7 @@ final class WindscribeMax: ObservableObject {
         while !Task.isCancelled && mine == watchGeneration {
             // A scan asks Windscribe for its state itself, once a second, and a connect holds the command line for up
             // to a minute: a second asker only makes it miss answers, or makes the command itself fail.
-            if SettingsRouter.shared.tab == .openvpn && !scanning && busy == nil { await refresh() } else { detect() }
+            if SettingsRouter.shared.tab == .connections && !scanning && busy == nil { await refresh() } else { detect() }
             try? await Task.sleep(nanoseconds: install == .ready ? 4_000_000_000 : 2_000_000_000)
         }
     }

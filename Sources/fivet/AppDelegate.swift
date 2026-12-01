@@ -59,7 +59,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             .store(in: &cancellables)
         // A built-in VPN (Windscribe, Express) connecting or ending is not a `vpn` session: its status drives the icon.
         MainActor.assumeIsolated {
-            Publishers.MergeMany(WindscribeMax.all.map { $0.$status.map { $0?.isConnected == true }.removeDuplicates() })
+            Publishers.MergeMany(WindscribeMax.all.map { $0.$status.map { $0?.isConnected == true }.removeDuplicates().eraseToAnyPublisher() }
+                                 + WindscribeMax.all.map { $0.$busy.map { $0 != nil }.removeDuplicates().eraseToAnyPublisher() }
+                                 + [NetBird.shared.$state.map { $0?.connected == true }.removeDuplicates().eraseToAnyPublisher(),
+                                    NetBird.shared.$animates.removeDuplicates().eraseToAnyPublisher(),
+                                    NetBird.shared.$state.map { $0?.connecting == true }.removeDuplicates().eraseToAnyPublisher()])
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.refreshIcon() }
                 .store(in: &cancellables)
@@ -134,9 +138,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         else if args.contains("--sso") { showSettings(tab: .sso) }
         else if args.contains("--settings") {
             // `--settings windscribe` (or `expressvpn`) opens the VPN tab on Windscribe (with FIVET_WINDSCRIBE_CLI=none in a test copy: its "not installed" screen).
-            if args.contains("windscribe") { SettingsRouter.shared.picked[.openvpn] = WindscribeMax.rowID; showSettings(tab: .openvpn) }
-            else if args.contains("expressvpn") { SettingsRouter.shared.picked[.openvpn] = WindscribeMax.expressRowID; showSettings(tab: .openvpn) }
-            else if args.contains("smart") { SettingsRouter.shared.picked[.openvpn] = SmartConnect.rowID; showSettings(tab: .openvpn) }
+            if args.contains("windscribe") { SettingsRouter.shared.picked[.connections] = WindscribeMax.rowID; showSettings(tab: .connections) }
+            else if args.contains("expressvpn") { SettingsRouter.shared.picked[.connections] = WindscribeMax.expressRowID; showSettings(tab: .connections) }
+            else if args.contains("smart") { SettingsRouter.shared.picked[.connections] = SmartConnect.rowID; showSettings(tab: .connections) }
             else { showSettings(tab: .connections) }
         }
         // `--self-update` (test hook): check the feed and install whatever newer version it names at once.
@@ -156,10 +160,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         // layout without Screen Recording permission.
         if let i = args.firstIndex(of: "--dump-settings") {
             let name = args.dropFirst(i + 1).first
-            let named: [String: SettingsTab] = ["mcp": .general, "connections": .connections, "forti": .connections, "smart": .openvpn, "openvpn": .openvpn, "windscribe": .openvpn, "expressvpn": .openvpn, "sso": .sso]
-            if name == "windscribe" { SettingsRouter.shared.picked[.openvpn] = WindscribeMax.rowID }   // the VPN tab with Windscribe picked
-            if name == "expressvpn" { SettingsRouter.shared.picked[.openvpn] = WindscribeMax.expressRowID }
-            if name == "smart" { SettingsRouter.shared.picked[.openvpn] = SmartConnect.rowID }
+            let named: [String: SettingsTab] = ["mcp": .general, "connections": .connections, "forti": .connections, "smart": .connections, "netbird": .connections, "openvpn": .connections, "windscribe": .connections, "expressvpn": .connections, "sso": .sso]
+            if name == "windscribe" { SettingsRouter.shared.picked[.connections] = WindscribeMax.rowID }   // the VPN tab with Windscribe picked
+            if name == "expressvpn" { SettingsRouter.shared.picked[.connections] = WindscribeMax.expressRowID }
+            if name == "smart" { SettingsRouter.shared.picked[.connections] = SmartConnect.rowID }
+            if name == "netbird" { SettingsRouter.shared.picked[.connections] = NetBird.rowID }
             showSettings(tab: name.flatMap { named[$0] } ?? .general)
             // FIVET_DUMP_HEIGHT=1400: a taller window, to see the bottom of a long form in one picture.
             if let h = ProcessInfo.processInfo.environment["FIVET_DUMP_HEIGHT"].flatMap(Double.init), let w = settingsWindow {
@@ -289,6 +294,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 menu.popUp(positioning: nil, at: NSPoint(x: 300, y: 800), in: nil)
             }
         }
+        #if !DISTRIBUTION
+        // `--dump-rows`: draws the stay-open lines of the menu (MenuRowView) one under the other into $TMPDIR/fivet-menu.png.
+        if args.contains("--dump-rows") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [self] in
+                rebuildMenu()
+                let rows = menu.items.compactMap { $0.view as? MenuRowView }
+                let width = rows.map(\.frame.width).max() ?? 200
+                let height = rows.reduce(0) { $0 + $1.frame.height }
+                let image = NSImage(size: NSSize(width: width, height: height + 8))
+                image.lockFocus()
+                NSColor(white: 0.17, alpha: 1).setFill()
+                NSRect(x: 0, y: 0, width: width, height: height + 8).fill()
+                var y = height + 4
+                for r in rows {
+                    r.setFrameSize(NSSize(width: width, height: r.frame.height))
+                    y -= r.frame.height
+                    NSGraphicsContext.saveGraphicsState()   // drawn straight on the dark ground: a cached bitmap would be white
+                    let move = NSAffineTransform()
+                    move.translateX(by: 0, yBy: y)
+                    move.concat()
+                    r.draw(r.bounds)
+                    NSGraphicsContext.restoreGraphicsState()
+                }
+                image.unlockFocus()
+                if let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: NSTemporaryDirectory() + "fivet-menu.png"))
+                }
+                Log.shared.write("rows dump: \(rows.count) stay-open lines, titles \(rows.map { $0.accessibilityLabel() ?? "" })")
+                NSApp.terminate(nil)
+            }
+        }
+        #endif
         if args.contains("--dump-statusitem") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
                 guard let b = statusItem.button, let rep = b.bitmapImageRepForCachingDisplay(in: b.bounds) else { return }
@@ -394,10 +431,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let resting: (VPNStatus) -> Bool = { $0.waitingForNetwork || $0.waitingToRetry }
         // A scan has its own icon: the tunnels it ends do not animate over it.
         let busy = scanning ? nil : all.first { ($0.phase == .connecting && !resting($0)) || $0.phase == .disconnecting }
+        // A built-in VPN (Windscribe, Express, NetBird) that is connecting or disconnecting blinks the icon like a tunnel does.
+        let built = scanning ? nil : builtInBusy()
         let offline = all.first(where: resting)
         let up = all.filter { $0.phase == .connected }.compactMap(\.connectionName)
-            + MainActor.assumeIsolated { WindscribeMax.all.filter(\.connected).map { $0.backend.menuName } }
-        if busy == nil { animTimer?.invalidate(); animTimer = nil }
+            + MainActor.assumeIsolated { WindscribeMax.all.filter(\.connected).map { $0.backend.menuName } + (NetBird.shared.connected ? ["NetBird"] : []) }
+        if busy == nil && built == nil { animTimer?.invalidate(); animTimer = nil }
         button.contentTintColor = nil
         var title = ""
         var tip = "FiveT — not connected"
@@ -405,7 +444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if scanning {
             button.image = scanningSymbol() ?? symbol("shield.fill")
             tip = "FiveT — \(MainActor.assumeIsolated { WindscribeMax.all.first(where: \.scanning)?.backend.title } ?? "a built-in VPN") is scanning for routes that work"
-        } else if let busy {
+        } else if busy != nil || built != nil {
             // One tunnel changing state animates the icon even while another is up. A running
             // animation keeps going: restarting it on every progress line pinned it to frame 0.
             if animTimer == nil {
@@ -416,8 +455,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 animTimer = t
                 tickAnimation()
             }
-            tip = busy.phase == .connecting ? "FiveT — connecting to \(busy.connectionName ?? "VPN")…"
-                                            : "FiveT — disconnecting \(busy.connectionName ?? "")…"
+            if let busy {
+                tip = busy.phase == .connecting ? "FiveT — connecting to \(busy.connectionName ?? "VPN")…"
+                                                : "FiveT — disconnecting \(busy.connectionName ?? "")…"
+            } else if let built {
+                tip = "FiveT — \(built.disconnecting ? "disconnecting" : "connecting to") \(built.name)…"
+            }
             if store.showNameInMenuBar && !up.isEmpty { title = " " + up.joined(separator: " + ") }
         } else if !up.isEmpty {
             button.image = symbol("checkmark.shield.fill")
@@ -443,6 +486,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         button.toolTip = tip
     }
 
+    /// The built-in service that is connecting or disconnecting right now, if any.
+    private func builtInBusy() -> (name: String, disconnecting: Bool)? {
+        MainActor.assumeIsolated {
+            if let m = WindscribeMax.all.first(where: { !$0.scanning && ($0.busy != nil || $0.status?.isConnecting == true) }) {
+                return (m.backend.title, m.busy == "Disconnecting…")
+            }
+            let nb = NetBird.shared
+            if nb.animates || nb.state?.connecting == true { return ("NetBird", nb.busy == "Disconnecting…") }
+            return nil
+        }
+    }
+
     private func tickAnimation() {
         let frames = ["shield", "shield.lefthalf.filled", "shield.fill", "shield.lefthalf.filled"]
         statusItem.button?.image = symbol(frames[animFrame % frames.count])
@@ -457,6 +512,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             return
         }
         rebuildMenu()
+        MenuRowView.afterClick = { [weak self] in self?.refreshLiveTitles() }
         menuTimer?.invalidate()
         var ticks = 0
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
@@ -535,7 +591,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         default: color = .tertiaryLabelColor
         }
         item.isEnabled = st?.phase != .disconnecting
-        decorate(item, dot(color))
+        decorate(item, dot(color), keepOpen: true)
         return item
     }
 
@@ -552,39 +608,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// has no line at all unless its app and command line are on this Mac and it is not known to be signed out.
     private func builtInItems() -> [NSMenuItem] {
         MainActor.assumeIsolated {
-            WindscribeMax.all.compactMap { m -> NSMenuItem? in
+            var netbird: [NSMenuItem] = []
+            if NetBird.shared.installed {
+                let item = NSMenuItem(title: "NetBird", action: #selector(toggleNetBird(_:)), keyEquivalent: "")
+                item.target = self
+                showNetBirdState(item)
+                netbird = [item]
+            }
+            return WindscribeMax.all.compactMap { m -> NSMenuItem? in
                 guard m.backend.installState() == .ready, m.status?.isLoggedIn != false else { return nil }
                 let item = NSMenuItem(title: m.backend.menuName, action: #selector(toggleBuiltIn(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = m.rowID
                 showBuiltInState(item, m)
                 return item
-            }
+            } + netbird
+        }
+    }
+
+    @MainActor private func showNetBirdState(_ item: NSMenuItem) {
+        let nb = NetBird.shared
+        item.isEnabled = nb.busy != "Disconnecting…"   // while it connects, a click stops it
+        item.title = nb.busy.map { "NetBird — \($0)" } ?? "NetBird"
+        decorate(item, dot(nb.connected ? .systemGreen : nb.busy != nil || nb.state?.connecting == true ? .systemOrange : .tertiaryLabelColor), keepOpen: true)
+    }
+
+    @objc private func toggleNetBird(_ sender: NSMenuItem) {
+        MainActor.assumeIsolated {
+            let nb = NetBird.shared
+            if nb.busy != nil { nb.cancel() } else if nb.connected { nb.disconnect() } else { nb.connect() }
         }
     }
 
     /// The dot (green connected, orange busy, grey off) and whether a click is possible.
     @MainActor private func showBuiltInState(_ item: NSMenuItem, _ m: WindscribeMax) {
-        item.isEnabled = !m.scanning && m.busy == nil
-        item.title = m.backend.menuName   // the plain title again: this runs every second, and `decorate` builds on the title
-        decorate(item, dot(m.connected ? .systemGreen : m.scanning || m.busy != nil || m.status?.isConnecting == true ? .systemOrange : .tertiaryLabelColor))
+        item.isEnabled = !m.scanning && m.busy != "Disconnecting…"   // while it connects, a click stops it
+        // The title built again: this runs every second, and `decorate` builds on the title.
+        item.title = m.busy.map { "\(m.backend.menuName) — \($0)" } ?? m.backend.menuName
+        decorate(item, dot(m.connected ? .systemGreen : m.scanning || m.busy != nil || m.status?.isConnecting == true ? .systemOrange : .tertiaryLabelColor), keepOpen: true)
     }
 
     private var askingBuiltIn = false
 
     /// While the menu is open: asks each service for its state, so the dots are right a moment after it opens.
     private func askBuiltIn() {
-        guard !askingBuiltIn, menu.items.contains(where: { $0.action == #selector(toggleBuiltIn(_:)) }) else { return }
+        guard !askingBuiltIn, menu.items.contains(where: { $0.action == #selector(toggleBuiltIn(_:)) || $0.action == #selector(toggleNetBird(_:)) }) else { return }
         askingBuiltIn = true
         Task { @MainActor in
             defer { askingBuiltIn = false }
             for m in WindscribeMax.all where !m.scanning && m.busy == nil && m.backend.installState() == .ready { await m.refresh() }
+            if NetBird.shared.installed, NetBird.shared.busy == nil { await NetBird.shared.refresh() }
         }
     }
 
     @objc private func toggleBuiltIn(_ sender: NSMenuItem) {
         MainActor.assumeIsolated {
             guard let m = WindscribeMax.service(for: sender.representedObject as? UUID) else { return }
+            if m.busy != nil { if m.connectingHere { m.stopConnect() }; return }   // a click while it connects stops it
             if m.connected || m.status?.isConnecting == true { m.disconnect() } else { m.connect() }
         }
     }
@@ -715,12 +795,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             if item.action == #selector(toggleConnection(_:)) {
                 item.title = title(for: c)
                 let st = vpn.status(for: id)
-                decorate(item, dot(st?.phase == .connected ? .systemGreen : st?.phase == .connecting || st?.phase == .disconnecting ? .systemOrange : .tertiaryLabelColor))
+                decorate(item, dot(st?.phase == .connected ? .systemGreen : st?.phase == .connecting || st?.phase == .disconnecting ? .systemOrange : .tertiaryLabelColor), keepOpen: true)
             }
         }
         for item in menu.items where item.action == #selector(toggleBuiltIn(_:)) {
             MainActor.assumeIsolated { if let m = WindscribeMax.service(for: item.representedObject as? UUID) { showBuiltInState(item, m) } }
         }
+        for item in menu.items where item.action == #selector(toggleNetBird(_:)) { MainActor.assumeIsolated { showNetBirdState(item) } }
         for item in menu.items where item.action == #selector(smartConnect) { showSmartConnectTitle(item, smartConnectTitle()) }
     }
 
@@ -728,7 +809,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// menu item (only its own, like the gear of Settings): the dots that say which VPN is up, the lightning bolt
     /// of Smart Connect and the warning shields were all invisible. A picture inside the text is drawn. Call it
     /// after the title and `isEnabled` are set.
-    private func decorate(_ item: NSMenuItem, _ picture: NSImage?) {
+    /// `keepOpen`: the line has a view of its own (MenuRowView), so a click does not close the menu.
+    private func decorate(_ item: NSMenuItem, _ picture: NSImage?, keepOpen: Bool = false) {
+        if keepOpen {
+            let row = (item.view as? MenuRowView) ?? MenuRowView()
+            if item.view !== row { item.view = row }
+            row.set(title: item.title, picture: picture, enabled: item.isEnabled)
+            return
+        }
         guard let picture else { item.attributedTitle = nil; return }
         let font = NSFont.menuFont(ofSize: 0)
         let attachment = NSTextAttachment()
@@ -744,7 +832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func showSmartConnectTitle(_ item: NSMenuItem, _ title: String) {
         item.title = title
-        decorate(item, menuSymbol("bolt.fill"))
+        decorate(item, menuSymbol("bolt.fill"), keepOpen: true)
     }
 
     /// "Smart Connect", or while a run goes on, what it is doing (a click then stops it).
@@ -763,6 +851,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func toggleConnection(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? UUID, let c = store.connection(id: id) else { return }
+        // A first connect on a Mac that is not set up asks for a password: that dialog cannot open over an open menu.
+        if vpn.needsSetup, vpn.status(for: id) == nil { menu.cancelTracking() }
         // Stopping never waits for a setup. What waits for one is a connect by id: connect() does
         // nothing for a tunnel already starting, so a second click during the password prompt does
         // not undo the first, and it uses the connection as it is by then.

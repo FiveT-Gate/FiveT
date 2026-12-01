@@ -140,6 +140,13 @@ if let first = cliArgs.first {
         #else
         exit(SSOCheck.run(pictures: Array(cliArgs.dropFirst())))
         #endif
+    case "--check-netbird-login":
+        // The NetBird login driver against a page of your own (test builds): --check-netbird-login URL EMAIL PASSWORD [SECRET].
+        #if DISTRIBUTION
+        print("--check-netbird-login is for test builds"); exit(2)
+        #else
+        NetBirdLoginCheck.run(Array(cliArgs.dropFirst()))
+        #endif
     case "--print-install":
         // The root shell command Install Helper… runs (no secrets in it), for checking its syntax.
         print(Setup.installCommands(sources: [URL(fileURLWithPath: Setup.bundledOpenfortivpnPath)], openvpn: Setup.bundledOpenVPNPath,

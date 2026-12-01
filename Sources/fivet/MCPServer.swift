@@ -375,7 +375,7 @@ final class MCPServer: ObservableObject {
         VPN owns the default route, normal apps (curl, Python, browsers) do not use it and internal host names \
         fail to resolve while `nslookup` against the pushed DNS server works. The fix is split DNS: FiveT writes \
         /etc/resolver/<domain> while connected for the DNS suffixes the gateway pushes and for the domains \
-        listed under the connection's "DNS domains" (Settings → Forti or VPN); add internal domains the \
+        listed under the connection's "DNS domains" (Settings → Connections); add internal domains the \
         gateway does not push. Use resolve and check_reachability to diagnose "VPN up but \
         host unreachable" in one call; they report both the tunnel DNS and the system resolver. \
         get_log returns event lines (info and errors) by default; ask for level "debug" for openfortivpn chatter. \
@@ -1075,7 +1075,7 @@ enum NetTools {
     private static func splitDNSHint(host: String, status st: VPNStatus) -> String {
         let parts = host.lowercased().split(separator: ".")
         let domain = parts.count >= 2 ? parts.suffix(2).joined(separator: ".") : host.lowercased()
-        var s = "Split DNS needed: add \"\(domain)\" to the connection's DNS domains (FiveT → Settings → Forti or VPN), then reconnect."
+        var s = "Split DNS needed: add \"\(domain)\" to the connection's DNS domains (FiveT → Settings → Connections), then reconnect."
         if let sd = st.splitDNS {
             if sd.state == "helper_needed" { s = "Split DNS is configured but the helper is missing: " + sd.detail }
             else if sd.domains.contains(where: { host.lowercased().hasSuffix($0) }) { s = "Split DNS is \(sd.state) for \(domain)\(sd.detail.isEmpty ? "" : " (" + sd.detail + ")"); the resolver file may need a few seconds, or the DNS server has no record for this host." }

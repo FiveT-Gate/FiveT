@@ -117,6 +117,7 @@ cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
 # Windscribe's own logo (the icon of its app, 128 px) for the Windscribe row and header.
 [ -f Resources/windscribe-logo.png ] && cp Resources/windscribe-logo.png "$APP/Contents/Resources/windscribe-logo.png"
 [ -f Resources/expressvpn-logo.png ] && cp Resources/expressvpn-logo.png "$APP/Contents/Resources/expressvpn-logo.png"
+[ -f Resources/netbird-logo.png ] && cp Resources/netbird-logo.png "$APP/Contents/Resources/netbird-logo.png"
 # The root helper's own text, sealed inside the app: the installed helper's `refresh` takes the new helper
 # from here, after checking the app's signature (Setup.swift), so an update needs no admin password.
 "$SCRATCH/release/fivet" --print-helper > "$APP/Contents/Resources/fivet-helper.sh"

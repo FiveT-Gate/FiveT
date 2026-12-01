@@ -703,20 +703,20 @@ final class VPNManager: ObservableObject {
         // ("JBSWY3DP…======" looks like key = value). Refused here, without naming them.
         if c.isOpenVPN {
             if c.ovpnProfile.trimmed.isEmpty {
-                fail(s, "\(c.name) has no OpenVPN profile. Import one in Settings → VPN.")
+                fail(s, "\(c.name) has no OpenVPN profile. Import one in Settings → Connections.")
                 return
             }
             let bad = OpenVPNProfile.problems(c.ovpnProfile)
             if !bad.isEmpty {
-                fail(s, "\(c.name)'s OpenVPN profile uses options FiveT does not allow: \(bad.joined(separator: ", ")). Import it again in Settings → VPN.")
+                fail(s, "\(c.name)'s OpenVPN profile uses options FiveT does not allow: \(bad.joined(separator: ", ")). Import it again in Settings → Connections.")
                 return
             }
         }
         let unknown = c.isOpenVPN ? [] : Connection.optionLines(c.extraConfig).map(\.key).filter { !Setup.allowedOptions.contains($0) }
         if !unknown.isEmpty {
             fail(s, unknown.count == 1
-                 ? "\(c.name) has an openfortivpn option FiveT does not allow. It is not shown: it may hold a password. Check Settings → Forti → Advanced."
-                 : "\(c.name) has \(unknown.count) openfortivpn options FiveT does not allow. They are not shown: they may hold a password. Check Settings → Forti → Advanced.")
+                 ? "\(c.name) has an openfortivpn option FiveT does not allow. It is not shown: it may hold a password. Check Settings → Connections → Advanced."
+                 : "\(c.name) has \(unknown.count) openfortivpn options FiveT does not allow. They are not shown: they may hold a password. Check Settings → Connections → Advanced.")
             return
         }
         // Never the failed login that gets the Mac's address banned (LoginGuard). When only the
@@ -1157,7 +1157,7 @@ final class VPNManager: ObservableObject {
             config = try V2RayConfig.forLaunch(c, tun: tun, localDNS: localDNS, direct: Array(Set(direct)).sorted(),
                                                serverIPs: serverIPs, verbose: ConnectionStore.shared.verboseLogging)
         } catch {
-            fail(s, "\(c.name) cannot be used: \(error.localizedDescription). Import it again in Settings → VPN.")
+            fail(s, "\(c.name) cannot be used: \(error.localizedDescription). Import it again in Settings → Connections.")
             return
         }
         s.sentCredentials = false
@@ -2673,7 +2673,7 @@ final class VPNManager: ObservableObject {
     private func friendly(_ line: String?) -> String? {
         guard let l = line else { return nil }
         if l == Self.v2rayNoTraffic {
-            return "The V2Ray server did not answer: it may be down or blocked, or the config is out of date. Try another server, or refresh the subscription in Settings → VPN."
+            return "The V2Ray server did not answer: it may be down or blocked, or the config is out of date. Try another server, or refresh the subscription in Settings → Connections."
         }
         if l.contains("does not allow this in a V2Ray config") {
             return l.replacingOccurrences(of: "ERROR:", with: "").trimmed
