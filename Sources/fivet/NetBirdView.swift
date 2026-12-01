@@ -36,7 +36,7 @@ struct NetBirdPanel: View {
                     Section {
                         Text("NetBird is not installed on this Mac. Install the NetBird app, sign in there once, then come back.")
                             .font(.subheadline).foregroundStyle(.secondary)
-                        Button("Download NetBird…") { NSWorkspace.shared.open(URL(string: "https://netbird.io/download")!) }
+                        Button("Download NetBird…") { NSWorkspace.shared.open(URL(string: "https://docs.netbird.io/get-started/install/macos")!) }
                     }
                 } else {
                     if nb.connected, let s = nb.state { details(s) }
