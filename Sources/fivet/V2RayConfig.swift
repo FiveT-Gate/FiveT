@@ -129,7 +129,15 @@ enum V2RayConfig {
             var user: [String: Any] = ["id": p.user, "encryption": q["encryption"].nonEmpty ?? "none"]
             if let flow = q["flow"].nonEmpty { user["flow"] = flow }
             out["settings"] = ["vnext": [server.merging(["users": [user]]) { a, _ in a }]]
-            out["streamSettings"] = try stream(q, network: q["type"] ?? "tcp", security: q["security"] ?? "none")
+            let s = try stream(q, network: q["type"] ?? "tcp", security: q["security"] ?? "none")
+            // Xray 26.x refuses to start a VLESS outbound with neither TLS/Reality nor VLESS encryption, unless the server is a
+            // private IP (checked with `xray run -test`, even for a domain name). Panels list such servers (and a
+            // "update the sub" placeholder at 1.1.1.1 the same way): FiveT says so at import, not after a failed connect.
+            let literalIP = p.host.contains(":") || p.host.allSatisfy { $0.isNumber || $0 == "." }
+            if s["security"] == nil, (user["encryption"] as? String) == "none", !(literalIP && VPNManager.isPrivateOrLocal(p.host)) {
+                throw Failure("VLESS without TLS or Reality is not supported (the Xray engine refuses it).")
+            }
+            out["streamSettings"] = s
         case "vmess":
             guard !p.user.isEmpty else { throw Failure("The VMess link has no user ID.") }
             let user: [String: Any] = ["id": p.user, "security": q["encryption"].nonEmpty ?? "auto"]
