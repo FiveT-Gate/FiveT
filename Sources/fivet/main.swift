@@ -132,6 +132,26 @@ if let first = cliArgs.first {
     case "--check-network":
         // The route/address helpers behind reconnect, split DNS and the kill switch, against fixed samples.
         exit(NetworkCheck.run())
+    case "--check-store", "--check-store-child", "--check-log":
+        // The connections file (a damaged or half-readable one is kept aside) and the log's event tail, against throwaway folders (test builds only).
+        #if DISTRIBUTION
+        print("\(first) is for test builds"); exit(2)
+        #else
+        exit(first == "--check-log" ? StoreCheck.runLog() : first == "--check-store" ? StoreCheck.run() : StoreCheck.child())
+        #endif
+    case "--check-download":
+        // A subscription address fetched the way FiveT does it (test builds only): prints "OK <n> configs" or "REFUSED <reason>".
+        #if DISTRIBUTION
+        print("--check-download is for test builds"); exit(2)
+        #else
+        guard cliArgs.count > 1, let url = URL(string: cliArgs[1]) else { print("usage: --check-download URL"); exit(2) }
+        Task {
+            do { print("OK \(try await V2RayConfig.fetchSubscription(url).configs.count) configs") }
+            catch { print("REFUSED \(error.localizedDescription)") }
+            exit(0)
+        }
+        RunLoop.main.run()
+        #endif
     case "--check-sso":
         // SSO codes against a throwaway data folder (FIVET_DATA_DIR, test builds only): a .fivet backup
         // round trip, the merge rules, and optionally the accounts a QR picture holds (a picture path).

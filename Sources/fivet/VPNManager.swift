@@ -1155,7 +1155,9 @@ final class VPNManager: ObservableObject {
         let config: String
         do {
             config = try V2RayConfig.forLaunch(c, tun: tun, localDNS: localDNS, direct: Array(Set(direct)).sorted(),
-                                               serverIPs: serverIPs, verbose: ConnectionStore.shared.verboseLogging)
+                                               serverIPs: serverIPs,
+                                               // Xray's "info" level logs every single connection (hundreds of lines a second): only with packet traces on.
+                                               verbose: ConnectionStore.shared.verboseLogging && ConnectionStore.shared.verbosePackets)
         } catch {
             fail(s, "\(c.name) cannot be used: \(error.localizedDescription). Import it again in Settings → Connections.")
             return

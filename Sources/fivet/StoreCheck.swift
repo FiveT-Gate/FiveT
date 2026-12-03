@@ -1,0 +1,79 @@
+import Foundation
+
+#if !DISTRIBUTION
+/// `FiveT --check-store` and `FiveT --check-log`: test builds only. Both work in a throwaway folder, never in
+/// the real app's data or ~/Library/Logs/fivet. Print PASS/FAIL lines.
+enum StoreCheck {
+    private static let samples: [(name: String, text: String, keptAside: Bool)] = [
+        ("damaged file", "{ this is not json", true),
+        ("one connection FiveT cannot read", #"{"version":1,"connections":[{"kind":"a-kind-from-a-newer-fivet"}]}"#, true),
+        ("empty list (old, fine)", #"{"version":1,"connections":[]}"#, false),
+        ("oldest format (no settings at all)", "{}", false),
+    ]
+
+    /// Parent: one child process for each sample, because ConnectionStore.shared loads its file only once per process.
+    static func run() -> Int32 {
+        guard let exe = Bundle.main.executableURL else { print("FAIL: no executable path"); return 2 }
+        var failed = 0
+        for (i, s) in samples.enumerated() {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fivet-check-store-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let file = dir.appendingPathComponent("connections.json")
+            try? Data(s.text.utf8).write(to: file)
+            let p = Process()
+            p.executableURL = exe
+            p.arguments = ["--check-store-child"]
+            p.environment = ["FIVET_DATA_DIR": dir.path, "FIVET_LOG_DIR": dir.appendingPathComponent("log").path]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            do { try p.run() } catch { print("FAIL \(s.name): cannot start the check (\(error))"); failed += 1; continue }
+            p.waitUntilExit()
+            let kept = (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?
+                .filter { $0.hasPrefix("connections.unreadable-") } ?? []
+            let sameBytes = kept.first.flatMap { try? String(contentsOf: dir.appendingPathComponent($0), encoding: .utf8) } == s.text
+            let rewritten = (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) } != nil
+            let ok = p.terminationStatus == 0 && rewritten
+                && (s.keptAside ? (kept.count == 1 && sameBytes) : kept.isEmpty)
+            print((ok ? "PASS " : "FAIL ") + "sample \(i + 1) (\(s.name)): " + (s.keptAside
+                  ? "the file as it was is kept aside, byte for byte" : "no copy kept, nothing to hide") + ", connections.json readable again")
+            if !ok { failed += 1 }
+        }
+        print(failed == 0 ? "store: all checks passed" : "store: \(failed) check(s) FAILED")
+        return failed == 0 ? 0 : 1
+    }
+
+    /// Child: only loads the store (the init does the work) and waits for its save.
+    static func child() -> Int32 {
+        _ = ConnectionStore.shared
+        Thread.sleep(forTimeInterval: 0.3)   // its log line goes out on a queue
+        return 0
+    }
+
+    /// The log keeps events when a flood of debug lines arrives, and a debug read still sees the flood.
+    static func runLog() -> Int32 {
+        var failed = 0
+        func check(_ ok: Bool, _ what: String) { print((ok ? "PASS " : "FAIL ") + what); if !ok { failed += 1 } }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fivet-check-log-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = Log(directory: dir)
+        log.write("[Office] tunnel is up")
+        log.write("[Office] something failed", level: .error)
+        for i in 0..<5000 { log.write("[Office] [Info] connection \(i)", level: .debug) }
+        log.write("[Office] last event")
+        let events = log.entries(level: .info, last: 100).map(\.message)
+        check(events == ["[Office] tunnel is up", "[Office] something failed", "[Office] last event"],
+              "5,000 debug lines did not push the events out (\(events.count) kept)")
+        let all = log.entries(level: .debug, last: 100_000)
+        check(all.count >= 2000 && all.count <= 2250, "a debug read still holds the recent tail (\(all.count) lines)")
+        check(all.last?.message == "[Office] last event", "a debug read ends with the newest line")
+        check(log.entries(level: .info, connection: "office", last: 2).map(\.message) == ["[Office] something failed", "[Office] last event"],
+              "the connection filter and the last-N limit work on events")
+        check(log.recentText().contains("tunnel is up") && !log.recentText().contains("connection 4999"), "diagnostics text shows events only")
+        let onDisk = (try? String(contentsOf: log.fileURL, encoding: .utf8)) ?? ""
+        check(onDisk.split(separator: "\n").count >= 5003, "the file still gets every line")
+        print(failed == 0 ? "log: all checks passed" : "log: \(failed) check(s) FAILED")
+        return failed == 0 ? 0 : 1
+    }
+}
+#endif

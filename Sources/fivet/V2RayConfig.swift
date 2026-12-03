@@ -504,6 +504,55 @@ enum V2RayConfig {
         return c?.url
     }
 
+    /// No real subscription comes near this; a broken or hostile server must not fill the Mac's memory.
+    static let maxSubscriptionBytes = 16 * 1024 * 1024
+
+    /// One download: refused over `maxSubscriptionBytes`, tried once more after a second when the network
+    /// dropped it (a timeout, a lost or refused connection), and failed with a plain reason otherwise.
+    /// The reason never holds the address: it carries the account's token.
+    static func fetchBody(_ session: URLSession, _ req: URLRequest, limit: Int = maxSubscriptionBytes) async throws -> (Data, URLResponse) {
+        func once() async throws -> (Data, URLResponse) {
+            let (bytes, response) = try await session.bytes(for: req)
+            if response.expectedContentLength > Int64(limit) { throw Failure(tooBig) }
+            var data = Data()
+            for try await byte in bytes {
+                data.append(byte)
+                if data.count > limit { throw Failure(tooBig) }
+            }
+            return (data, response)
+        }
+        do {
+            do { return try await once() }
+            catch let e as URLError where [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(e.code) {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                return try await once()
+            }
+        } catch let e as URLError {
+            throw Failure(plainReason(e.code) ?? e.localizedDescription)
+        }
+    }
+
+    private static let tooBig = "The subscription answer is far too big (over 16 MB). It is not a subscription list."
+
+    /// What a failed download means, in plain words; nil for a code that has no better text than the system's.
+    static func plainReason(_ code: URLError.Code) -> String? {
+        switch code {
+        case .cannotFindHost, .dnsLookupFailed:
+            return "The subscription address was not found. It may hold a typo, or this network blocks it."
+        case .timedOut:
+            return "The subscription server did not answer in time. This network may be blocking it. Try again or switch network."
+        case .networkConnectionLost, .cannotConnectToHost:
+            return "The connection to the subscription server was cut. This network may be blocking it. Try again or switch network."
+        case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected:
+            return "The secure connection to the subscription server failed (its certificate or TLS). A filter on this network may be tampering with it."
+        case .notConnectedToInternet:
+            return "The Mac is not connected to the internet."
+        default:
+            return nil
+        }
+    }
+
     /// The configs a subscription URL lists now, and the title its server gives it.
     static func fetchSubscription(_ url: URL) async throws -> (title: String?, configs: [Imported], problems: [String], info: SubscriptionUsage?) {
         var req = URLRequest(url: url, timeoutInterval: 20)
@@ -515,11 +564,11 @@ enum V2RayConfig {
         defer { session.finishTasksAndInvalidate() }
         // Panels behind Cloudflare answer 502 now and then for a second or two: tried 3 times, as apps like V2Box do.
         var attempt = 0
-        var (data, response) = try await session.data(for: req)
+        var (data, response) = try await fetchBody(session, req)
         while let http = response as? HTTPURLResponse, http.statusCode >= 500, attempt < 2 {
             attempt += 1
             try await Task.sleep(nanoseconds: UInt64(attempt) * 1_500_000_000)
-            (data, response) = try await session.data(for: req)
+            (data, response) = try await fetchBody(session, req)
         }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw Failure(http.statusCode >= 500

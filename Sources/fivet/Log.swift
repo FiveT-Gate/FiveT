@@ -34,16 +34,32 @@ final class Log {
 
     let fileURL: URL
     private let queue = DispatchQueue(label: "fivet.log")
+    /// Every level, the last 2,000 lines: what `level: .debug` reads.
     private var recent: [LogEntry] = []
+    /// Info and error lines only, kept apart: with Detailed log on, Xray writes a few hundred debug
+    /// lines a second, which pushed every event out of `recent` in seconds and left Copy Diagnostics
+    /// and `get_log` with nothing to show.
+    private var events: [LogEntry] = []
     private let maxRecent = 2000
     private var handle: FileHandle?
     private var size: UInt64 = 0
     private static let maxBytes: UInt64 = 2_000_000
 
-    private init() {
-        let fm = FileManager.default
-        let dir = fm.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+    private convenience init() {
+        var dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Logs/fivet", isDirectory: true)
+        #if !DISTRIBUTION
+        // Self-checks (--check-store) keep their lines out of the real log.
+        if let test = ProcessInfo.processInfo.environment["FIVET_LOG_DIR"], !test.isEmpty {
+            dir = URL(fileURLWithPath: test, isDirectory: true)
+        }
+        #endif
+        self.init(directory: dir)
+    }
+
+    /// A log in another folder (the self-check uses a throwaway one, never ~/Library/Logs/fivet).
+    init(directory dir: URL) {
+        let fm = FileManager.default
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         fileURL = dir.appendingPathComponent("fivet.log")
         openFile()
@@ -77,11 +93,17 @@ final class Log {
             ? message.split(whereSeparator: \.isNewline).joined(separator: " ⏎ ") : message
         let entry = LogEntry(date: Date(), level: level, connection: Log.connection(in: message), message: message)
         queue.async {
-            self.recent.append(entry)
             // Dropped in batches: taking one entry off the front of a full array moves the other 1,999
             // every time, and a detailed log can be a few thousand lines a second.
+            self.recent.append(entry)
             if self.recent.count > self.maxRecent + 250 {
                 self.recent.removeFirst(self.recent.count - self.maxRecent)
+            }
+            if entry.level >= .info {
+                self.events.append(entry)
+                if self.events.count > self.maxRecent + 250 {
+                    self.events.removeFirst(self.events.count - self.maxRecent)
+                }
             }
             if let data = (self.fileLine(entry) + "\n").data(using: .utf8) {
                 // The throwing API: the old write(_:) raises an exception (a crash) when the disk is full.
@@ -108,7 +130,8 @@ final class Log {
     /// after `since`, containing `grep` (case-insensitive); the last `last` matches.
     func entries(level: LogLevel = .info, connection: String? = nil, since: Date? = nil,
                  grep: String? = nil, last: Int = 60) -> [LogEntry] {
-        let all = queue.sync { recent }
+        // Info and above never has to wade through debug lines; only a debug read needs the full tail.
+        let all = queue.sync { level >= .info ? events : recent }
         let conn = connection?.trimmed.lowercased()
         let needle = grep?.trimmed.lowercased()
         var out: [LogEntry] = []
