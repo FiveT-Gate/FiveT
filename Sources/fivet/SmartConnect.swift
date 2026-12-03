@@ -44,7 +44,7 @@ final class SmartConnect: ObservableObject {
 
     /// Sites a VPN has to open, checked in the first, quick round. Fixed, not a setting, and not shown to the user.
     /// A VPN that cannot open one is tried after the ones that can; a new list makes kept scores count as old.
-    static let requiredSites = ["youtube.com", "x.com", "instagram.com", "telegram.org", "chatgpt.com", "whatsapp.com", "claude.ai", "analytics.google.com"]
+    static let requiredSites = ["youtube.com", "x.com", "instagram.com", "telegram.org", "chatgpt.com", "whatsapp.com", "claude.ai"]
 
     /// A score this young is used without a new check.
     static let freshFor: TimeInterval = 15 * 60
