@@ -859,8 +859,15 @@ enum MCPTools {
                 if let v = m.web { d["page_ms"] = Int(v) }
                 if let v = m.speed { d["download_mbps"] = (v * 10).rounded() / 10 }
                 if let v = m.upload { d["upload_mbps"] = (v * 10).rounded() / 10 }
+                if let v = m.siteMs { d["site_page_ms"] = Int(v) }
+                if let v = m.rtt { d["round_trip_ms"] = Int(v) }
+                if let v = m.rttP95 { d["round_trip_p95_ms"] = Int(v) }
                 if let v = m.jitter { d["jitter_ms"] = Int(v) }
                 if let v = m.loss { d["lost_requests_percent"] = Int(v) }
+                if let v = m.bloat { d["bufferbloat_ms"] = Int(v) }
+                if let v = m.sustained { d["worst_download_mbps"] = (v * 10).rounded() / 10 }
+                if let v = m.exitCountry { d["exit_country"] = v }
+                if let v = m.exitColo, !v.isEmpty { d["exit_datacenter"] = v }
                 if let v = m.sitesFailed, !v.isEmpty { d["blocked_sites"] = v }
                 if let v = m.failure { d["failure"] = v }
                 if let v = m.note { d["note"] = v }
@@ -869,7 +876,8 @@ enum MCPTools {
             var d = withSessions(statusDict(VPNManager.shared.status))
             d["outcome"] = sc.outcomeName
             d["goal"] = goal.name
-            d["tested_sites"] = goal.sites
+            d["tested_sites"] = goal.sites.map(SmartGoal.host)
+            d["methods"] = goal.methods
             d["best"] = sc.winner.flatMap { names[$0]?.name } ?? NSNull()
             d["message"] = message
             d["ranking"] = ranking

@@ -301,37 +301,134 @@ enum WindscribeCLI {
         return code.count == 3 && code != "000"
     }
 
-    /// Steadiness: `count` quick page requests one after the other. `jitter`: the mean change in answer time between
-    /// neighbours (ms), nil when fewer than two answered; `loss`: the share that got no answer (%).
-    static func stability(socksPort: Int? = nil, count: Int = 6) async -> (jitter: Double?, loss: Double) {
-        var times: [Double] = []
-        for _ in 0..<count where !Task.isCancelled {
-            if let ms = await fetch(webURL, maxSeconds: 2, socksPort: socksPort).firstByteMs { times.append(ms) }
+    // MARK: Smart Connect probes for one goal
+
+    /// What one site check found: whether it counts as open, and ms until its answer began (nil when not open).
+    struct SiteResult: Equatable {
+        var open: Bool
+        var ms: Double?
+    }
+
+    /// `entry` ("host" or "host/path") fetched for real: headers and the first 2 KB. `ok`: the status codes that mean
+    /// open (an API that answers 401 without a key); without it any answer but 403 and 451 is open. A Cloudflare
+    /// challenge (`cf-mitigated: challenge`) is open: a browser solves it.
+    static func site(_ entry: String, ok: [Int]? = nil, socksPort: Int? = nil, maxSeconds: Int = 3) async -> SiteResult {
+        guard SmartGoal.validEntry(entry) else { return SiteResult(open: false, ms: nil) }
+        let proxy = socksPort.map { ["--socks5-hostname", "127.0.0.1:\($0)"] } ?? []
+        let out = await run("/usr/bin/curl", ["-s", "-D", "-", "-o", "/dev/null", "-r", "0-2047", "--max-time", "\(maxSeconds)"] + proxy
+                                              + ["-w", "\n@@ %{http_code} %{time_starttransfer}", "https://" + (entry.contains("/") ? entry : entry + "/")],
+                            timeout: TimeInterval(maxSeconds + 2))
+        return parseSite(out.text, ok: ok)
+    }
+
+    static func parseSite(_ text: String, ok: [Int]?) -> SiteResult {
+        guard let r = text.range(of: "@@ ", options: .backwards) else { return SiteResult(open: false, ms: nil) }
+        let f = text[r.upperBound...].split(whereSeparator: \.isWhitespace)
+        guard f.count >= 2, let code = Int(f[0]), code != 0, let t = Double(f[1]) else { return SiteResult(open: false, ms: nil) }
+        let challenge = text[..<r.lowerBound].lowercased().contains("cf-mitigated: challenge")
+        let open = challenge || (ok.map { $0.contains(code) } ?? (code != 403 && code != 451))
+        return SiteResult(open: open, ms: open ? t * 1000 : nil)
+    }
+
+    /// Answer times of a request series on ONE kept connection (the handshake is in the first request only, which is dropped).
+    struct RTT: Equatable {
+        /// ms of the middle answer and of the slowest-but-5% one, mean change between neighbours, % that got no answer.
+        var median: Double?
+        var p95: Double?
+        var jitter: Double?
+        var loss: Double
+    }
+
+    /// `count` requests to the small Cloudflare page, one curl so the connection is kept: each answer takes about one round trip.
+    static func rtt(socksPort: Int? = nil, count: Int = 10) async -> RTT {
+        let proxy = socksPort.map { ["--socks5-hostname", "127.0.0.1:\($0)"] } ?? []
+        var args = ["-s", "--max-time", "2", "-w", "%{http_code} %{time_starttransfer}\n"] + proxy
+        for _ in 0...count { args += ["-o", "/dev/null", webURL] }
+        let out = await run("/usr/bin/curl", args, timeout: TimeInterval((count + 1) * 2 + 3))
+        return parseRTT(out.text)
+    }
+
+    static func parseRTT(_ text: String) -> RTT {
+        let rows = text.split(whereSeparator: \.isNewline).dropFirst()   // the first one carries the handshake
+        guard !rows.isEmpty else { return RTT(median: nil, p95: nil, jitter: nil, loss: 100) }
+        let times: [Double] = rows.compactMap {
+            let f = $0.split(whereSeparator: \.isWhitespace)
+            guard f.count >= 2, f[0] == "204" || f[0] == "200", let t = Double(f[1]), t > 0 else { return nil }
+            return t * 1000
         }
+        let sorted = times.sorted()
         let diffs = zip(times, times.dropFirst()).map { abs($0 - $1) }
-        return (diffs.isEmpty ? nil : diffs.reduce(0, +) / Double(diffs.count), Double(count - times.count) / Double(count) * 100)
+        return RTT(median: sorted.isEmpty ? nil : sorted[sorted.count / 2],
+                   p95: sorted.isEmpty ? nil : sorted[min(sorted.count - 1, Int((Double(sorted.count) * 0.95).rounded(.up)) - 1)],
+                   jitter: diffs.isEmpty ? nil : diffs.reduce(0, +) / Double(diffs.count),
+                   loss: Double(rows.count - times.count) / Double(rows.count) * 100)
+    }
+
+    /// The same series while a download fills the line: the rise over the idle one is the bufferbloat.
+    static func loadedRTT(socksPort: Int? = nil, count: Int = 8) async -> RTT {
+        async let load = fetch(speedURL, maxSeconds: 4, socksPort: socksPort)
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        let r = await rtt(socksPort: socksPort, count: count)
+        _ = await load
+        return r
+    }
+
+    /// `windows` downloads one after the other: the worst one says whether the line stalls, the middle one is its speed.
+    static func sustained(socksPort: Int? = nil, windows: Int = 3, seconds: Int = 2, streams: Int = 1, url: String? = nil) async -> (min: Double, median: Double) {
+        var speeds: [Double] = []
+        for _ in 0..<windows where !Task.isCancelled { speeds.append(await downloadSpeed(socksPort: socksPort, seconds: seconds, streams: streams, url: url)) }
+        let s = speeds.sorted()
+        return (s.first ?? 0, s.isEmpty ? 0 : s[s.count / 2])
+    }
+
+    /// The country and Cloudflare data centre this route comes out in (nil when the page does not answer).
+    static func exit(socksPort: Int? = nil) async -> (country: String, colo: String)? {
+        let proxy = socksPort.map { ["--socks5-hostname", "127.0.0.1:\($0)"] } ?? []
+        let out = await run("/usr/bin/curl", ["-s", "--max-time", "3"] + proxy + ["https://cloudflare.com/cdn-cgi/trace"], timeout: 5)
+        return parseTrace(out.text)
+    }
+
+    static func parseTrace(_ text: String) -> (country: String, colo: String)? {
+        var v: [String: String] = [:]
+        for line in text.split(whereSeparator: \.isNewline) {
+            let kv = line.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 { v[String(kv[0])] = String(kv[1]) }
+        }
+        guard let loc = v["loc"], loc.count == 2, loc.allSatisfy({ $0.isASCII && $0.isUppercase }) else { return nil }
+        return (loc, v["colo"] ?? "")
     }
 
     /// Upload speed in Mbit/s: as much of 25 MB as goes up within `seconds` (a cut-off upload counts, over the
-    /// time it ran after connecting); 0 when nothing went.
-    static func uploadSpeed(socksPort: Int? = nil, seconds: Int = 4) async -> Double {
+    /// time it ran after connecting), summed over `streams` at once; 0 when nothing went.
+    static func uploadSpeed(socksPort: Int? = nil, seconds: Int = 4, streams: Int = 1) async -> Double {
         let file = NSTemporaryDirectory() + "fivet-upload-\(UUID().uuidString).bin"
         guard FileManager.default.createFile(atPath: file, contents: Data(count: 25_000_000)) else { return 0 }
         defer { try? FileManager.default.removeItem(atPath: file) }
         let proxy = socksPort.map { ["--socks5-hostname", "127.0.0.1:\($0)"] } ?? []
-        let out = await run("/usr/bin/curl", ["-s", "-o", "/dev/null", "--max-time", "\(seconds)"] + proxy
-                                              + ["-H", "Content-Type: application/octet-stream", "--data-binary", "@\(file)",
-                                                 "-w", "%{size_upload} %{time_pretransfer} %{time_total}", uploadURL],
-                            timeout: TimeInterval(seconds + 3))
-        let f = out.text.split(whereSeparator: \.isWhitespace).compactMap { Double($0) }
-        guard f.count == 3, f[2] - f[1] > 0.2, f[0] > 0 else { return 0 }
-        return f[0] * 8 / (f[2] - f[1]) / 1_000_000
+        return await withTaskGroup(of: Double.self) { group in
+            for _ in 0..<max(1, streams) {
+                group.addTask {
+                    let out = await run("/usr/bin/curl", ["-s", "-o", "/dev/null", "--max-time", "\(seconds)"] + proxy
+                                                          + ["-H", "Content-Type: application/octet-stream", "--data-binary", "@\(file)",
+                                                             "-w", "%{size_upload} %{time_pretransfer} %{time_total}", uploadURL],
+                                        timeout: TimeInterval(seconds + 3))
+                    let f = out.text.split(whereSeparator: \.isWhitespace).compactMap { Double($0) }
+                    guard f.count == 3, f[2] - f[1] > 0.2, f[0] > 0 else { return 0 }
+                    return f[0] * 8 / (f[2] - f[1]) / 1_000_000
+                }
+            }
+            return await group.reduce(0, +)
+        }
     }
 
     /// Download speed in Mbit/s: as much of 25 MB as comes within 4 s (a fixed time, so a fast route is measured at
-    /// full speed and a slow one does not hold the test up); 0 when nothing came.
-    static func downloadSpeed(socksPort: Int? = nil, seconds: Int = 4) async -> Double {
-        await fetch(speedURL, maxSeconds: seconds, socksPort: socksPort).mbps ?? 0
+    /// full speed and a slow one does not hold the test up); 0 when nothing came. `streams` at once are summed;
+    /// `url` replaces Cloudflare's file (the CDN a job really uses).
+    static func downloadSpeed(socksPort: Int? = nil, seconds: Int = 4, streams: Int = 1, url: String? = nil) async -> Double {
+        await withTaskGroup(of: Double.self) { group in
+            for _ in 0..<max(1, streams) { group.addTask { await fetch(url ?? speedURL, maxSeconds: seconds, socksPort: socksPort).mbps ?? 0 } }
+            return await group.reduce(0, +)
+        }
     }
 }
 
@@ -511,15 +608,31 @@ enum WindscribeCheck {
               && SmartGoal.match("ChatGPT")?.name == "chatbot" && SmartGoal.match("big torrent")?.name == "download" && SmartGoal.match("xyz") == nil,
               "smart goal: words map to goals")
         check(!SmartGoal.validSite("a.com/x") && !SmartGoal.validSite("-o") && SmartGoal.validSite("i.ytimg.com"), "smart goal: only host names reach curl")
-        check((SmartGoal.upload.score(web: 100, speed: 20, upload: 80) ?? 0) > (SmartGoal.upload.score(web: 100, speed: 20, upload: 2) ?? 0)
-              && (SmartGoal.download.score(web: 900, speed: 150, upload: nil) ?? 0) > (SmartGoal.download.score(web: 100, speed: 5, upload: nil) ?? 0),
+        typealias M = SmartConnect.Measure
+        check((SmartGoal.upload.score(M(speed: 20, upload: 80, rtt: 50, bloat: 20)) ?? 0) > (SmartGoal.upload.score(M(speed: 20, upload: 2, rtt: 50, bloat: 20)) ?? 0)
+              && (SmartGoal.download.score(M(speed: 150, sustained: 140, web: 900)) ?? 0) > (SmartGoal.download.score(M(speed: 5, sustained: 1, web: 100)) ?? 0),
               "smart goal: upload goal rewards upload speed, download goal rewards download speed")
         check(SmartGoal.match("whatsapp call")?.name == "call" && SmartGoal.match("Valorant")?.name == "gaming" && SmartGoal.match("telegram")?.name == "social"
               && SmartGoal.match("npm install")?.name == "dev" && SmartGoal.match("Netflix")?.name == "streaming" && SmartGoal.match("gmail")?.name == "work",
               "smart goal: more words map to goals")
-        check((SmartGoal.call.score(web: 300, speed: 20, upload: 8, jitter: 10, loss: 0) ?? 0) > (SmartGoal.call.score(web: 300, speed: 20, upload: 8, jitter: 250, loss: 20) ?? 0)
-              && (SmartGoal.gaming.score(web: 100, speed: 5, jitter: 15, loss: 0) ?? 0) > (SmartGoal.gaming.score(web: 100, speed: 80, jitter: 200, loss: 10) ?? 0),
-              "smart goal: a call or game prefers the steady line over the fast one")
+        check((SmartGoal.call.score(M(upload: 8, rtt: 60, jitter: 10, loss: 0, bloat: 20)) ?? 0) > (SmartGoal.call.score(M(upload: 8, rtt: 60, jitter: 250, loss: 20, bloat: 20)) ?? 0)
+              && (SmartGoal.gaming.score(M(rtt: 40, jitter: 15, loss: 0, bloat: 10)) ?? 0) > (SmartGoal.gaming.score(M(speed: 80, rtt: 40, jitter: 200, loss: 10, bloat: 10)) ?? 0)
+              && (SmartGoal.video.score(M(rtt: 80, sustained: 25)) ?? 0) > (SmartGoal.video.score(M(speed: 90, rtt: 80, sustained: 0.5)) ?? 0),
+              "smart goal: a call or game prefers the steady line over the fast one, a video the one that does not stall")
+        check(WindscribeCLI.parseSite("HTTP/2 403\r\ncf-mitigated: challenge\r\n\r\n\n@@ 403 0.210", ok: nil) == .init(open: true, ms: 210)
+              && !WindscribeCLI.parseSite("HTTP/2 403\r\n\r\n\n@@ 403 0.100", ok: nil).open
+              && WindscribeCLI.parseSite("HTTP/2 401\r\n\r\n\n@@ 401 0.100", ok: [401]).open
+              && !WindscribeCLI.parseSite("HTTP/2 403\r\n\r\n\n@@ 403 0.100", ok: [401]).open
+              && !WindscribeCLI.parseSite("\n@@ 000 0.000", ok: nil).open && !WindscribeCLI.parseSite("", ok: nil).open,
+              "smart goal: site verdicts (challenge open, refusal blocked, API codes per site)")
+        let series = WindscribeCLI.parseRTT("204 0.300\n204 0.050\n204 0.060\n000 0.000\n204 0.040\n")
+        check(series.median == 50 && series.loss == 25 && series.jitter.map({ abs($0 - 15) < 0.01 }) == true
+              && WindscribeCLI.parseRTT("").loss == 100 && WindscribeCLI.parseRTT("000 0\n000 0\n").median == nil,
+              "smart goal: round-trip series (first request dropped, loss, jitter)")
+        check(WindscribeCLI.parseTrace("fl=1\nloc=DE\ncolo=FRA\n")?.country == "DE" && WindscribeCLI.parseTrace("loc=xx\n") == nil && WindscribeCLI.parseTrace("") == nil,
+              "smart goal: exit country from the trace page")
+        check(SmartGoal.validEntry("api.github.com/zen") && SmartGoal.validEntry("pypi.org/simple/pip/") && !SmartGoal.validEntry("a.com/x y") && !SmartGoal.validEntry("-o"),
+              "smart goal: site entries are safe for curl")
         check(SmartGoal.general.adding(["netflix.com"]).name == "custom" && SmartGoal.chatbot.adding(["x.com"]).sites.contains("x.com"), "smart goal: extra sites")
         check(SmartConnect.rank([(v1, 90, 50, 100, 1), (v2, 60, 10, 400, 0), (v3, nil, nil, nil, 0)]) == [v2, v1], "smart connect: a VPN that opens all the sites goes first, an unscored one is left out")
         check(SmartConnect.keeps(upScore: 80, upSiteFails: 0, bestScore: 89, bestSiteFails: 0), "smart connect: 9 points more does not switch")

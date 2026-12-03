@@ -31,9 +31,18 @@ final class SmartConnect: ObservableObject {
         var speed: Double?
         /// Mbit/s of the upload (only a run for the goal "upload" measures it).
         var upload: Double?
-        /// ms of change between neighbouring page requests, and the % that got no answer (goals that need a steady line).
+        /// Goal tests: round trip (middle and 95th percentile, ms) and jitter on one kept connection, the % of requests
+        /// that got no answer, ms the round trip rose under a download (bufferbloat), Mbit/s of the worst of three
+        /// downloads, ms of the open sites' pages, and where the VPN comes out (country, Cloudflare data centre).
+        var rtt: Double?
+        var rttP95: Double?
         var jitter: Double?
         var loss: Double?
+        var bloat: Double?
+        var sustained: Double?
+        var siteMs: Double?
+        var exitCountry: String?
+        var exitColo: String?
         /// ms until a web page began to answer.
         var web: Double?
         var failure: String?
@@ -224,7 +233,7 @@ final class SmartConnect: ObservableObject {
             // A score from before may be of a server that has died since: a quick look before the connect.
             if !e.builtIn, !measuredNow.contains(e.id), let c = store.connection(id: e.id), c.isV2Ray, !vpn.killSwitchActive {
                 step = "Checking \(e.name)…"
-                let (m, side) = await quick(c, sites: [])
+                let (m, side) = await quick(c, goal: SmartGoal.custom([]))
                 if let side { stopSide(side) }
                 if Task.isCancelled { return .untouched }
                 if let f = m.failure {
@@ -380,7 +389,7 @@ final class SmartConnect: ObservableObject {
         }
         guard !jobs.isEmpty else { return }
         step = "Checking \(jobs.count) VPN\(jobs.count == 1 ? "" : "s")…"
-        let sites = goal.sites
+        let g = goal
         // The network and profile each measurement belongs to are those from before the probes began.
         let keys = Dictionary(uniqueKeysWithValues: jobs.map { ($0.entry.id, key($0.entry)) })
         let tunnelIDs = Set(jobs.filter { $0.connection == nil }.map(\.entry.id))
@@ -390,7 +399,7 @@ final class SmartConnect: ObservableObject {
             if Task.isCancelled { return }
             let got = await withTaskGroup(of: (UUID, Measure, Side?).self) { group -> [(UUID, Measure, Side?)] in
                 for j in jobs[start..<min(start + Self.sideLimit, jobs.count)] {
-                    group.addTask { let r = await self.quick(j.connection, sites: sites); return (j.entry.id, r.0, r.1) }
+                    group.addTask { let r = await self.quick(j.connection, goal: g); return (j.entry.id, r.0, r.1) }
                 }
                 var all: [(UUID, Measure, Side?)] = []
                 for await r in group { all.append(r) }
@@ -420,16 +429,8 @@ final class SmartConnect: ObservableObject {
             testing = e.id
             let k = keys[e.id] ?? key(e)
             let port = round[e.id]?.side?.port
-            let speed = await WindscribeCLI.downloadSpeed(socksPort: port, seconds: goal.seconds)
-            let up = goal.measuresUpload ? await WindscribeCLI.uploadSpeed(socksPort: port, seconds: goal.seconds) : nil
-            let steady = goal.measuresStability ? await WindscribeCLI.stability(socksPort: port) : nil
+            let m = await Self.deepen(a.m, goal: goal, port: port)
             if Task.isCancelled { return }
-            var m = a.m
-            m.speed = speed
-            m.upload = up
-            m.jitter = steady?.jitter
-            m.loss = steady?.loss
-            m.score = goal.score(web: m.web, speed: speed, upload: up, jitter: m.jitter, loss: m.loss)
             results[e.id] = m
             measuredNow.insert(e.id)
             // Only the general score is kept: the others are for one goal and must not be taken for the next run's.
@@ -443,7 +444,8 @@ final class SmartConnect: ObservableObject {
     /// The first round for one VPN: a web page (twice at most, 2 s each) and the person's sites at the same time.
     /// `connection` nil: through the Mac's route (the VPN that is up); else through a side Xray, returned so the
     /// download can use it (the caller stops it).
-    private func quick(_ connection: Connection?, sites: [String]) async -> (Measure, Side?) {
+    private func quick(_ connection: Connection?, goal: SmartGoal) async -> (Measure, Side?) {
+        let sites = goal.sites
         var side: Side?
         if let c = connection {
             let started = await startSide(c)
@@ -451,29 +453,92 @@ final class SmartConnect: ObservableObject {
             side = s
         }
         let port = side?.port
-        async let blocked = Self.sitesBlocked(sites, socksPort: port)
+        async let checked = Self.checkSites(goal, socksPort: port)
         var web = await WindscribeCLI.webResponse(socksPort: port, tries: 1, maxSeconds: 2)
         // One more try before a server is written off: a single missed page would take a good VPN out of the choice.
         if web >= WindscribeCLI.webFailedMs, !Task.isCancelled { web = await WindscribeCLI.webResponse(socksPort: port, tries: 1, maxSeconds: 3) }
-        let failed = await blocked
+        let c = await checked
+        let failed = c.failed
         // The test page is down but the person's sites answer: the VPN works. A slow page time keeps its score low.
         if web >= WindscribeCLI.webFailedMs, !sites.isEmpty, failed.count < sites.count { web = 2000 }
         if web >= WindscribeCLI.webFailedMs {
             if let side { stopSide(side) }
             return (Measure(failure: connection == nil ? "No traffic comes through" : "Its server does not answer"), nil)
         }
-        Log.shared.write("Smart Connect: quick check, web \(Int(web)) ms" + (failed.isEmpty ? "" : ", not open: " + failed.joined(separator: ", ")))
-        return (Measure(web: web, at: Date(), sitesFailed: failed, sitesTested: sites), side)
+        Log.shared.write("Smart Connect: quick check, web \(Int(web)) ms" + (c.exit.map { ", exit \($0.country)" } ?? "")
+                         + (failed.isEmpty ? "" : ", not open: " + failed.joined(separator: ", ")))
+        return (Measure(siteMs: c.ms, exitCountry: c.exit?.country, exitColo: c.exit?.colo, web: web, note: c.note, at: Date(),
+                        sitesFailed: failed, sitesTested: sites), side)
     }
 
-    /// The sites that do not open, in the list's order. All at once.
-    private nonisolated static func sitesBlocked(_ sites: [String], socksPort: Int?) async -> [String] {
-        await withTaskGroup(of: (Int, Bool).self) { group in
-            for (i, s) in sites.enumerated() { group.addTask { (i, await WindscribeCLI.opens(s, socksPort: socksPort)) } }
-            var closed: [Int] = []
-            for await (i, ok) in group where !ok { closed.append(i) }
-            return closed.sorted().map { sites[$0] }
+    /// What the site round found: the sites that are blocked (in the list's order), ms of the open sites' pages (the
+    /// middle one), the exit, and a note when the exit alone rules the VPN out.
+    private struct SiteCheck {
+        var failed: [String] = []
+        var ms: Double?
+        var exit: (country: String, colo: String)?
+        var note: String?
+    }
+
+    /// The general goal only asks whether a site answers (HEAD). The others fetch each site for real and judge the
+    /// answer (see `WindscribeCLI.site`), and look up the exit: a refused exit blocks every site of the goal.
+    private nonisolated static func checkSites(_ goal: SmartGoal, socksPort: Int?) async -> SiteCheck {
+        let sites = goal.sites
+        if goal.isGeneral {
+            let closed = await withTaskGroup(of: (Int, Bool).self) { group -> [Int] in
+                for (i, s) in sites.enumerated() { group.addTask { (i, await WindscribeCLI.opens(s, socksPort: socksPort)) } }
+                var closed: [Int] = []
+                for await (i, ok) in group where !ok { closed.append(i) }
+                return closed.sorted()
+            }
+            return SiteCheck(failed: closed.map { sites[$0] })
         }
+        async let exit = WindscribeCLI.exit(socksPort: socksPort)
+        let found = await withTaskGroup(of: (Int, WindscribeCLI.SiteResult).self) { group -> [(Int, WindscribeCLI.SiteResult)] in
+            for (i, s) in sites.enumerated() { group.addTask { (i, await WindscribeCLI.site(s, ok: goal.ok[s], socksPort: socksPort)) } }
+            var all: [(Int, WindscribeCLI.SiteResult)] = []
+            for await r in group { all.append(r) }
+            return all.sorted { $0.0 < $1.0 }
+        }
+        var c = SiteCheck()
+        c.exit = await exit
+        let times = found.compactMap(\.1.ms).sorted()
+        c.ms = times.isEmpty ? nil : times[times.count / 2]
+        c.failed = found.filter { !$0.1.open }.map { SmartGoal.host(sites[$0.0]) }
+        if let e = c.exit, goal.refusedExits.contains(e.country) {
+            c.failed = sites.map(SmartGoal.host)
+            c.note = "Comes out in \(e.country), which the service refuses"
+        }
+        return c
+    }
+
+    /// The slow tests of one VPN, the ones the goal weighs (see `SmartGoal.methods`), one after the other so they
+    /// do not share the line. The general goal keeps its short download.
+    private nonisolated static func deepen(_ first: Measure, goal: SmartGoal, port: Int?) async -> Measure {
+        var m = first
+        if goal.isGeneral {
+            m.speed = await WindscribeCLI.downloadSpeed(socksPort: port, seconds: goal.seconds)
+        } else {
+            if goal.wantsSeries {
+                let r = await WindscribeCLI.rtt(socksPort: port, count: goal.samples)
+                m.rtt = r.median; m.rttP95 = r.p95; m.jitter = r.jitter; m.loss = r.loss
+                if goal.w.bloat > 0, !Task.isCancelled {
+                    let busy = await WindscribeCLI.loadedRTT(socksPort: port)
+                    // No answer at all while the download ran: the line is full, the worst case.
+                    m.bloat = busy.median.map { max(0, $0 - (r.median ?? $0)) } ?? 400
+                }
+            }
+            if goal.w.sustained > 0, !Task.isCancelled {
+                let s = await WindscribeCLI.sustained(socksPort: port, seconds: goal.seconds, streams: goal.streams, url: goal.downloadURL)
+                m.sustained = s.min
+                m.speed = s.median
+            } else if goal.w.down > 0, !Task.isCancelled {
+                m.speed = await WindscribeCLI.downloadSpeed(socksPort: port, seconds: goal.seconds, streams: goal.streams, url: goal.downloadURL)
+            }
+            if goal.w.up > 0, !Task.isCancelled { m.upload = await WindscribeCLI.uploadSpeed(socksPort: port, seconds: goal.seconds, streams: goal.streams) }
+        }
+        m.score = goal.score(m)
+        return m
     }
 
     /// Times a web page, then a download, through the Mac's route or a local proxy.

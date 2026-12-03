@@ -334,7 +334,7 @@ Shield → **Settings** → **General** → **MCP** (a section that folds out):
 | `get_diagnostics` | the same text as Copy Diagnostics |
 | `resolve` | `{host}` — answer from the tunnel's DNS servers *and* from the system resolver |
 | `check_reachability` | `{host, port=443}` — DNS both ways, route check, TCP connect, plain-language diagnosis |
-| `smart_connect` | `{goal, sites[], connect=true, timeout_seconds=180}` — tests every VPN switched on in Smart Connect for a goal (call, gaming, video, streaming, download, upload, chatbot, dev, work, social, general, or the user's words; extra `sites` must open), connects the best, or only ranks with `connect:false`; returns outcome, best, ranking |
+| `smart_connect` | `{goal, sites[], connect=true, timeout_seconds=180}` — tests every VPN switched on in Smart Connect for a goal (call, gaming, video, streaming, download, upload, chatbot, dev, work, social, general, or the user's words; extra `sites` must open), connects the best, or only ranks with `connect:false`; each goal has its own tests (real site fetches judged by status, a Cloudflare challenge counts as open; exit country; round trip, jitter and loss on one kept connection; bufferbloat under a download; worst of 3 downloads; multi-stream download/upload), listed in `methods` of the reply; returns outcome, best, methods, ranking |
 | `get_settings` | the switches: `kill_switch`, `bypass_iranian_websites`, `failover`, `apps_only`, `vpn_apps`, `auto_reconnect`, `watchdog`, `show_name_in_menu_bar` |
 | `set_settings` | only the switches given; `vpn_apps` replaces the whole list. **Lowering protection asks you first** (below) |
 | `unblock_internet` | lifts a kill switch block, **after you say yes in a dialog** |
