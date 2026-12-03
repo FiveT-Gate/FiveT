@@ -14,8 +14,8 @@ OFV_VERSION=1.24.2
 OFV_SHA256=9e773c773bdb1d44b2d54215e43573adcca1685ed0e63e58177bf52e16cbf7e5
 OFV_URL=https://github.com/adrienverge/openfortivpn/archive/refs/tags/v$OFV_VERSION.tar.gz
 # 3.5 is OpenSSL's long-term-support line (security fixes until April 2030).
-SSL_VERSION=3.5.9
-SSL_SHA256=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+SSL_VERSION=3.5.10
+SSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 SSL_URL=https://github.com/openssl/openssl/releases/download/openssl-$SSL_VERSION/openssl-$SSL_VERSION.tar.gz
 # FiveT itself is arm64 and runs on macOS 13 or newer: the same for its openfortivpn.
 ARCH=arm64
