@@ -380,6 +380,7 @@ final class MCPServer: ObservableObject {
         host unreachable" in one call; they report both the tunnel DNS and the system resolver. \
         get_log returns event lines (info and errors) by default; ask for level "debug" for openfortivpn chatter. \
         get_settings and set_settings read and change the switches (kill switch, failover, Bypass Iranian Websites, apps-only mode and its app list, reconnect, watchdog); unblock_internet lifts a kill switch block; export_settings and import_settings write and read a .fivet backup file (all connections and settings). These protect the user's privacy: change only what they asked for. Lowering protection (kill switch off, apps-only on, Bypass Iranian Websites on, unblock_internet) makes FiveT ask the user in a dialog on the Mac; if they decline, nothing changes. In apps-only mode (V2Ray and Outline) the VPN carries just the chosen apps, which the user starts from FiveT's menu (Open with VPN): the rest of the Mac is not on the VPN, and get_status shows interface "app-proxy".
+        smart_connect picks the best VPN for what the user wants to do (calls, gaming, YouTube, streaming, download, upload, chatbots, developer work, office work, social apps, or any sites they name) by testing every VPN switched on in Smart Connect, and connects it; connect=false only ranks them.
         Passwords and one-time-code secrets are never returned in a reply: the backup file holds them, encrypted so only FiveT can read it, so export_settings and import_settings always ask the user in a dialog on the Mac first.
         """
 
@@ -435,6 +436,14 @@ enum MCPTools {
                 "wait": ["type": "boolean", "default": true, "description": "false returns immediately with outcome \"started\"; poll get_status afterwards."],
              ],
              required: ["name"]),
+        tool("smart_connect",
+             "Finds the best VPN for a job and, unless connect is false, connects it. Give the user's goal in \"goal\": call (Zoom, Meet, Teams, WhatsApp calls: steady line, upload), gaming (steady, low delay), video (YouTube), streaming (Netflix, Disney+, Spotify, Twitch), download (big files, updates), upload (backups, sending files), chatbot (ChatGPT, Claude, Gemini and their APIs), dev (GitHub, npm, PyPI, Docker), work (Google Drive, Office, Slack, email), social (Telegram, Instagram, X, WhatsApp, Facebook), or general (the best all-round VPN). Any word the user used works (\"youtube\", \"torrent\", \"chatgpt\"); for something else (\"netflix\", a bank's site) add the host names in \"sites\" and they must open through the VPN. FiveT tests every VPN switched on in Settings → VPN → Smart Connect (My VPNs, Windscribe, Express; never Forti) without changing the Mac's connection: do the goal's sites open, how fast does a page answer, the download (and for upload the upload) speed. It then connects the best one, or keeps the one that is up unless another is clearly better; one VPN at a time, so the VPN that was up is disconnected. connect=false only ranks them and changes nothing: use it for \"which VPN is best for X?\". Takes about 20-60 s. Returns the outcome (connected, kept, ranked, failed, stopped), the best VPN and a ranking with each VPN's score, page time, speeds, blocked sites and failure. OpenVPN VPNs, Windscribe and Express cannot be tested without connecting: they use their last measurement or scan, marked in \"note\".",
+             properties: [
+                "goal": ["type": "string", "description": "call, gaming, video, streaming, download, upload, chatbot, dev, work, social or general; or the user's own words, e.g. \"youtube\", \"best for uploading backups\", \"chatgpt\". Omit with \"sites\" to test only those sites."],
+                "sites": ["type": "array", "items": ["type": "string"], "maxItems": 10, "description": "Extra host names that must open through the VPN, e.g. [\"netflix.com\"]. No scheme or path."],
+                "connect": ["type": "boolean", "default": true, "description": "false: rank only, connect nothing."],
+                "timeout_seconds": ["type": "integer", "minimum": 30, "maximum": 600, "default": 180, "description": "How long to wait before returning outcome \"still_running\" (the run goes on; call get_status)."],
+             ]),
         tool("disconnect",
              "Disconnect the VPN connection (by name, or without a name whatever is up). Also stops a reconnect loop and lifts a kill switch block. Waits until the tunnel is down and returns the resulting status. Safe to call when nothing is connected.",
              properties: [
@@ -579,6 +588,9 @@ enum MCPTools {
             d["outcome"] = "still_connecting"
             d["message"] = "Still connecting after \(Int(timeout)) s. Call get_status to follow it, or disconnect to stop."
             return result(d)
+
+        case "smart_connect":
+            return try smartConnect(args)
 
         case "disconnect":
             if let raw = args["name"] as? String, !raw.trimmed.isEmpty {
@@ -795,6 +807,74 @@ enum MCPTools {
         return ["kill_switch": st.killSwitch, "bypass_iranian_websites": st.bypassIran, "failover": st.autoFailover,
                 "apps_only": st.appsOnly, "vpn_apps": st.vpnApps, "auto_reconnect": st.autoReconnect,
                 "watchdog": st.watchdog, "show_name_in_menu_bar": st.showNameInMenuBar]
+    }
+
+    /// The goal of a `smart_connect` call: a name or words, plus the sites the person named.
+    private static func smartGoal(_ args: [String: Any]) throws -> SmartGoal {
+        let said = (args["goal"] as? String)?.trimmed ?? ""
+        let extra = ((args["sites"] as? [String]) ?? []).map { $0.trimmed.lowercased() }.filter { !$0.isEmpty }
+        if let bad = extra.first(where: { !SmartGoal.validSite($0) }) { throw RPCError(-32602, "'\(bad)' is not a host name: give e.g. netflix.com, no scheme or path") }
+        if said.isEmpty { return extra.isEmpty ? .general : .custom(extra) }
+        if let g = SmartGoal.match(said) { return g.adding(extra) }
+        // Words FiveT does not know are fine when the sites say what matters.
+        if !extra.isEmpty { return .custom(extra) }
+        throw RPCError(-32602, "No goal matches '\(said)'. Use call, gaming, video, streaming, download, upload, chatbot, dev, work, social or general, or name the sites that must open in 'sites'.")
+    }
+
+    /// Smart Connect lives on the main actor; the MCP server runs on its own thread.
+    private static func sc<T>(_ body: @MainActor (SmartConnect) -> T) -> T {
+        onMain { MainActor.assumeIsolated { body(SmartConnect.shared) } }
+    }
+
+    /// Runs Smart Connect for a goal and waits for the end of the run (or the timeout).
+    private static func smartConnect(_ args: [String: Any]) throws -> [String: Any] {
+        let goal = try smartGoal(args)
+        let apply = (args["connect"] as? Bool) ?? true
+        let timeout = Double(min(max(intArg(args["timeout_seconds"]) ?? 180, 30), 600))
+        if sc({ $0.running }) {
+            let step = sc { $0.step }
+            return result(["outcome": "busy", "message": "Smart Connect is already running (\(step)). Wait for it, then ask again."], isError: true)
+        }
+        sc { $0.start(goal: goal, rankOnly: !apply) }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if sc({ !$0.running && $0.notice != nil }) { break }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        return sc { sc in
+            guard !sc.running, let message = sc.notice else {
+                return result(["outcome": "still_running", "goal": goal.name,
+                               "message": "Still working (\(sc.step)). It goes on in FiveT; call get_status to see the result."])
+            }
+            let names = Dictionary(uniqueKeysWithValues: sc.entries.map { ($0.id, $0) })
+            let scored = sc.results.filter { $0.value.failure == nil }.map {
+                (id: $0.key, score: $0.value.score, speed: $0.value.speed, web: $0.value.web, siteFails: $0.value.sitesFailed?.count ?? 0)
+            }
+            // Ranked ones first (best first), then the rest by name.
+            let order = SmartConnect.rank(scored) + sc.results.keys.filter { id in !SmartConnect.rank(scored).contains(id) }.sorted { (names[$0]?.name ?? "") < (names[$1]?.name ?? "") }
+            let ranking: [[String: Any]] = order.compactMap { id in
+                guard let e = names[id], let m = sc.results[id] else { return nil }
+                var d: [String: Any] = ["name": e.name, "connected": sc.isUp(id)]
+                if let v = m.score { d["score"] = v }
+                if let v = m.web { d["page_ms"] = Int(v) }
+                if let v = m.speed { d["download_mbps"] = (v * 10).rounded() / 10 }
+                if let v = m.upload { d["upload_mbps"] = (v * 10).rounded() / 10 }
+                if let v = m.jitter { d["jitter_ms"] = Int(v) }
+                if let v = m.loss { d["lost_requests_percent"] = Int(v) }
+                if let v = m.sitesFailed, !v.isEmpty { d["blocked_sites"] = v }
+                if let v = m.failure { d["failure"] = v }
+                if let v = m.note { d["note"] = v }
+                return d
+            }
+            var d = withSessions(statusDict(VPNManager.shared.status))
+            d["outcome"] = sc.outcomeName
+            d["goal"] = goal.name
+            d["tested_sites"] = goal.sites
+            d["best"] = sc.winner.flatMap { names[$0]?.name } ?? NSNull()
+            d["message"] = message
+            d["ranking"] = ranking
+            return result(d, isError: sc.noticeIsError)
+        }
     }
 
     static func onMain<T>(_ body: () throws -> T) rethrows -> T {

@@ -29,6 +29,11 @@ final class SmartConnect: ObservableObject {
         var score: Int?
         /// Mbit/s of the download.
         var speed: Double?
+        /// Mbit/s of the upload (only a run for the goal "upload" measures it).
+        var upload: Double?
+        /// ms of change between neighbouring page requests, and the % that got no answer (goals that need a steady line).
+        var jitter: Double?
+        var loss: Double?
         /// ms until a web page began to answer.
         var web: Double?
         var failure: String?
@@ -44,7 +49,7 @@ final class SmartConnect: ObservableObject {
 
     /// Sites a VPN has to open, checked in the first, quick round. Fixed, not a setting, and not shown to the user.
     /// A VPN that cannot open one is tried after the ones that can; a new list makes kept scores count as old.
-    static let requiredSites = ["youtube.com", "x.com", "instagram.com", "telegram.org", "chatgpt.com", "whatsapp.com", "claude.ai"]
+    nonisolated static let requiredSites = ["youtube.com", "x.com", "instagram.com", "telegram.org", "chatgpt.com", "whatsapp.com", "claude.ai"]
 
     /// A score this young is used without a new check.
     static let freshFor: TimeInterval = 15 * 60
@@ -66,6 +71,12 @@ final class SmartConnect: ObservableObject {
     @Published private(set) var noticeIsError = false
     /// The VPN the notice says is connected; the header stops saying so once it is down (disconnected by hand).
     @Published private(set) var noticeConnection: UUID?
+    /// What the run is for (the MCP tool `smart_connect` sets one; the menu and the tab always run `general`).
+    private(set) var goal = SmartGoal.general
+    /// Only ranks the VPNs for the goal: nothing is connected or disconnected.
+    private var rankOnly = false
+    /// How the last run ended: connected, kept, ranked, stopped or failed.
+    private(set) var outcomeName = ""
 
     private var task: Task<Void, Never>?
     /// This run has started connecting something: from then on the VPN from before may be down, or going down.
@@ -107,8 +118,11 @@ final class SmartConnect: ObservableObject {
     // MARK: Running
 
     /// Starts a run (after the helper is set up, on a Mac that is not yet).
-    func start() {
+    func start(goal: SmartGoal = .general, rankOnly: Bool = false) {
         guard !running else { return }
+        notice = nil   // a caller that waits (the MCP tool) knows the run is over when this is set again
+        self.goal = goal
+        self.rankOnly = rankOnly
         guard !WindscribeMax.scanActive else { return tell("A scan of Windscribe or Express is running. Stop it first.", error: true) }
         guard entries.contains(where: isOn) else { return tell("Switch on at least one VPN.", error: true) }
         SetupFlow.shared.whenReady({ [weak self] in self?.begin() },
@@ -135,6 +149,7 @@ final class SmartConnect: ObservableObject {
         notice = nil
         noticeConnection = nil
         changed = false
+        outcomeName = ""
         blockedAtStart = vpn.killSwitchActive
         task = Task {
             await self.refreshBuiltIn()
@@ -146,18 +161,25 @@ final class SmartConnect: ObservableObject {
             await Task { @MainActor in
                 switch outcome {
                 case .connected(let name, let m):
+                    self.outcomeName = "connected"
                     self.tell("Connected to \(name)" + (m.score.map { ": score \($0)" } ?? "") + (m.speed.map { String(format: " · %.0f Mbit/s", $0) } ?? "") + ".", connection: self.winner)
+                case .ranked(let name):
+                    self.outcomeName = "ranked"
+                    self.tell("Best for \(self.goal.name): \(name). Nothing changed.", connection: nil)
                 case .kept(let name):
+                    self.outcomeName = "kept"
                     self.tell("\(name) is already the best one. Nothing changed.", connection: self.winner)
                 case .untouched:
+                    self.outcomeName = "stopped"
                     self.tell("Stopped. Nothing changed.")
                 case .nothing:
+                    self.outcomeName = "failed"
                     await self.putBack(before)
                     // Said only when it is true: the VPN from before may not have come back up.
                     let back = before.map { self.isUp($0) ? " Back to \($0.name)." : " \($0.name) did not come back up either." } ?? ""
                     // Said too: a block that stays (see putBack) is why nothing loads, and the menu's Unblock Internet ends it.
                     let blocked = self.vpn.killSwitchActive ? " The kill switch is blocking the internet." : ""
-                    let none = list.isEmpty ? "Switch on at least one VPN." : "None of the \(list.count) VPNs could be connected."
+                    let none = list.isEmpty ? "Switch on at least one VPN." : "None of the \(list.count) VPNs could be \(self.rankOnly ? "checked" : "connected")."
                     self.tell((cancelled ? "Stopped." : none) + back + blocked, error: !cancelled)
                 }
             }.value
@@ -169,7 +191,7 @@ final class SmartConnect: ObservableObject {
     }
 
     /// `untouched`: stopped during the check, before anything was connected or disconnected.
-    private enum Outcome { case connected(String, Measure), kept(String), untouched, nothing }
+    private enum Outcome { case connected(String, Measure), kept(String), ranked(String), untouched, nothing }
 
     /// First the check, in the background: every VPN gets a score while the Mac's connection stays as it is. Only
     /// then the one change: the best VPN is connected (the next best if it does not come up, and so on).
@@ -184,6 +206,10 @@ final class SmartConnect: ObservableObject {
         var order: [Entry] = Self.rank(scored).compactMap { id in list.first { $0.id == id } }
         order += list.filter { e in results[e.id]?.failure == nil && !order.contains(e) }
         await refreshBuiltIn()   // the check took a while: "already the best" must be true now
+        if rankOnly {
+            winner = order.first?.id
+            return order.first.map { .ranked($0.name) } ?? .nothing
+        }
         // The VPN that is up stays when the best one is not clearly better: no switch for a few points.
         if let up = upNow(), let first = order.first, first.id != up.id, let m = results[up.id], m.failure == nil,
            Self.keeps(upScore: m.score, upSiteFails: m.sitesFailed?.count ?? 0,
@@ -219,7 +245,7 @@ final class SmartConnect: ObservableObject {
             }
             if Task.isCancelled { return .nothing }
             if ok {
-                Task { await self.learn(e) }   // its score as it is now, for the next time (an old one may be of another day)
+                if goal.isGeneral { Task { await self.learn(e) } }   // its score as it is now, for the next time (an old one may be of another day)
                 return .connected(e.name, results[e.id] ?? Measure())
             }
             results[e.id] = Measure(failure: failure ?? "Did not connect")
@@ -276,7 +302,7 @@ final class SmartConnect: ObservableObject {
         let k = key(e)
         func fresh() -> Measure? {
             guard cache, let m = remembered[k], let at = m.at, Date().timeIntervalSince(at) < Self.freshFor,
-                  m.sitesTested == Self.requiredSites else { return nil }
+                  m.sitesTested == goal.sites else { return nil }
             return m
         }
         if isUp(e), e.builtIn || vpn.appProxyPort(for: e.id) == nil {
@@ -334,7 +360,7 @@ final class SmartConnect: ObservableObject {
     /// page and the person's sites, every VPN at once), then a 2 s download for the best two only: downloads at the
     /// same time would share the Mac's line and measure nothing.
     private func gather(_ list: [Entry]) async {
-        if UserDefaults.standard.bool(forKey: "smartClassic") {
+        if goal.isGeneral, UserDefaults.standard.bool(forKey: "smartClassic") {
             for (i, e) in list.enumerated() {
                 if Task.isCancelled { return }
                 step = "Checking \(e.name) (\(i + 1) of \(list.count))…"
@@ -346,7 +372,7 @@ final class SmartConnect: ObservableObject {
         }
         var jobs: [(entry: Entry, connection: Connection?)] = []
         for e in list {
-            switch plan(e, cache: true) {
+            switch plan(e, cache: goal.isGeneral) {   // a score for another goal says nothing about this one
             case .done(let m): results[e.id] = m
             case .tunnel: jobs.append((e, nil))
             case .probe(let c): jobs.append((e, c))
@@ -354,7 +380,7 @@ final class SmartConnect: ObservableObject {
         }
         guard !jobs.isEmpty else { return }
         step = "Checking \(jobs.count) VPN\(jobs.count == 1 ? "" : "s")…"
-        let sites = Self.requiredSites
+        let sites = goal.sites
         // The network and profile each measurement belongs to are those from before the probes began.
         let keys = Dictionary(uniqueKeysWithValues: jobs.map { ($0.entry.id, key($0.entry)) })
         let tunnelIDs = Set(jobs.filter { $0.connection == nil }.map(\.entry.id))
@@ -386,21 +412,28 @@ final class SmartConnect: ObservableObject {
         for (i, a) in alive.enumerated() {
             let e = a.entry
             // The VPN that is up always gets its download: without a score it could be left for any other one.
-            guard i < 2 || tunnelIDs.contains(e.id), !Task.isCancelled else {
+            guard i < goal.tested || tunnelIDs.contains(e.id), !Task.isCancelled else {
                 results[e.id] = { var m = a.m; m.note = "Not measured: slower to answer"; return m }()
                 continue
             }
             step = "Measuring \(e.name)…"
             testing = e.id
             let k = keys[e.id] ?? key(e)
-            let speed = await WindscribeCLI.downloadSpeed(socksPort: round[e.id]?.side?.port, seconds: 2)
+            let port = round[e.id]?.side?.port
+            let speed = await WindscribeCLI.downloadSpeed(socksPort: port, seconds: goal.seconds)
+            let up = goal.measuresUpload ? await WindscribeCLI.uploadSpeed(socksPort: port, seconds: goal.seconds) : nil
+            let steady = goal.measuresStability ? await WindscribeCLI.stability(socksPort: port) : nil
             if Task.isCancelled { return }
             var m = a.m
             m.speed = speed
-            m.score = WindscribeResult.score(ping: nil, loss: nil, jitter: nil, web: m.web, speed: speed)
+            m.upload = up
+            m.jitter = steady?.jitter
+            m.loss = steady?.loss
+            m.score = goal.score(web: m.web, speed: speed, upload: up, jitter: m.jitter, loss: m.loss)
             results[e.id] = m
             measuredNow.insert(e.id)
-            if !e.builtIn { remember(m, for: e, key: k) }
+            // Only the general score is kept: the others are for one goal and must not be taken for the next run's.
+            if !e.builtIn, goal.isGeneral { remember(m, for: e, key: k) }
         }
         // The ones that were not given a download were measured too: the quick look is as fresh as it gets.
         for a in alive { measuredNow.insert(a.entry.id) }

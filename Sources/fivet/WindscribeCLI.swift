@@ -258,6 +258,7 @@ enum WindscribeCLI {
     static let webFailedMs = 9999.0
     private static let webURL = "https://cp.cloudflare.com/generate_204"
     private static let speedURL = "https://speed.cloudflare.com/__down?bytes=25000000"
+    private static let uploadURL = "https://speed.cloudflare.com/__up"
 
     /// `curl` on `url` for at most `maxSeconds`; a download cut off by the limit still counts, over the time it ran.
     /// `socksPort`: through FiveT's local SOCKS proxy (a VPN that carries only apps) instead of the Mac's route.
@@ -298,6 +299,33 @@ enum WindscribeCLI {
                                               + ["-w", "%{http_code}", "https://\(site)/"], timeout: TimeInterval(maxSeconds + 2))
         let code = out.text.trimmingCharacters(in: .whitespacesAndNewlines)
         return code.count == 3 && code != "000"
+    }
+
+    /// Steadiness: `count` quick page requests one after the other. `jitter`: the mean change in answer time between
+    /// neighbours (ms), nil when fewer than two answered; `loss`: the share that got no answer (%).
+    static func stability(socksPort: Int? = nil, count: Int = 6) async -> (jitter: Double?, loss: Double) {
+        var times: [Double] = []
+        for _ in 0..<count where !Task.isCancelled {
+            if let ms = await fetch(webURL, maxSeconds: 2, socksPort: socksPort).firstByteMs { times.append(ms) }
+        }
+        let diffs = zip(times, times.dropFirst()).map { abs($0 - $1) }
+        return (diffs.isEmpty ? nil : diffs.reduce(0, +) / Double(diffs.count), Double(count - times.count) / Double(count) * 100)
+    }
+
+    /// Upload speed in Mbit/s: as much of 25 MB as goes up within `seconds` (a cut-off upload counts, over the
+    /// time it ran after connecting); 0 when nothing went.
+    static func uploadSpeed(socksPort: Int? = nil, seconds: Int = 4) async -> Double {
+        let file = NSTemporaryDirectory() + "fivet-upload-\(UUID().uuidString).bin"
+        guard FileManager.default.createFile(atPath: file, contents: Data(count: 25_000_000)) else { return 0 }
+        defer { try? FileManager.default.removeItem(atPath: file) }
+        let proxy = socksPort.map { ["--socks5-hostname", "127.0.0.1:\($0)"] } ?? []
+        let out = await run("/usr/bin/curl", ["-s", "-o", "/dev/null", "--max-time", "\(seconds)"] + proxy
+                                              + ["-H", "Content-Type: application/octet-stream", "--data-binary", "@\(file)",
+                                                 "-w", "%{size_upload} %{time_pretransfer} %{time_total}", uploadURL],
+                            timeout: TimeInterval(seconds + 3))
+        let f = out.text.split(whereSeparator: \.isWhitespace).compactMap { Double($0) }
+        guard f.count == 3, f[2] - f[1] > 0.2, f[0] > 0 else { return 0 }
+        return f[0] * 8 / (f[2] - f[1]) / 1_000_000
     }
 
     /// Download speed in Mbit/s: as much of 25 MB as comes within 4 s (a fixed time, so a fast route is measured at
@@ -479,6 +507,20 @@ enum WindscribeCheck {
         check(SmartConnect.pick([(v1, 80, 20, 300), (v2, 90, 10, 400), (v3, nil, nil, nil)]) == v2, "smart connect: the best score wins")
         check(SmartConnect.pick([(v1, 80, 20, 300), (v2, 80, 40, 400)]) == v2, "smart connect: the same score, the faster download wins")
         check(SmartConnect.pick([(v1, nil, nil, nil)]) == nil, "smart connect: nothing worked, nothing picked")
+        check(SmartGoal.match("best VPN for YouTube")?.name == "video" && SmartGoal.match("upload my backups")?.name == "upload"
+              && SmartGoal.match("ChatGPT")?.name == "chatbot" && SmartGoal.match("big torrent")?.name == "download" && SmartGoal.match("xyz") == nil,
+              "smart goal: words map to goals")
+        check(!SmartGoal.validSite("a.com/x") && !SmartGoal.validSite("-o") && SmartGoal.validSite("i.ytimg.com"), "smart goal: only host names reach curl")
+        check((SmartGoal.upload.score(web: 100, speed: 20, upload: 80) ?? 0) > (SmartGoal.upload.score(web: 100, speed: 20, upload: 2) ?? 0)
+              && (SmartGoal.download.score(web: 900, speed: 150, upload: nil) ?? 0) > (SmartGoal.download.score(web: 100, speed: 5, upload: nil) ?? 0),
+              "smart goal: upload goal rewards upload speed, download goal rewards download speed")
+        check(SmartGoal.match("whatsapp call")?.name == "call" && SmartGoal.match("Valorant")?.name == "gaming" && SmartGoal.match("telegram")?.name == "social"
+              && SmartGoal.match("npm install")?.name == "dev" && SmartGoal.match("Netflix")?.name == "streaming" && SmartGoal.match("gmail")?.name == "work",
+              "smart goal: more words map to goals")
+        check((SmartGoal.call.score(web: 300, speed: 20, upload: 8, jitter: 10, loss: 0) ?? 0) > (SmartGoal.call.score(web: 300, speed: 20, upload: 8, jitter: 250, loss: 20) ?? 0)
+              && (SmartGoal.gaming.score(web: 100, speed: 5, jitter: 15, loss: 0) ?? 0) > (SmartGoal.gaming.score(web: 100, speed: 80, jitter: 200, loss: 10) ?? 0),
+              "smart goal: a call or game prefers the steady line over the fast one")
+        check(SmartGoal.general.adding(["netflix.com"]).name == "custom" && SmartGoal.chatbot.adding(["x.com"]).sites.contains("x.com"), "smart goal: extra sites")
         check(SmartConnect.rank([(v1, 90, 50, 100, 1), (v2, 60, 10, 400, 0), (v3, nil, nil, nil, 0)]) == [v2, v1], "smart connect: a VPN that opens all the sites goes first, an unscored one is left out")
         check(SmartConnect.keeps(upScore: 80, upSiteFails: 0, bestScore: 89, bestSiteFails: 0), "smart connect: 9 points more does not switch")
         check(!SmartConnect.keeps(upScore: 80, upSiteFails: 0, bestScore: 90, bestSiteFails: 0), "smart connect: 10 points more switches")
