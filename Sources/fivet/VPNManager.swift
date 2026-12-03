@@ -1817,7 +1817,9 @@ final class VPNManager: ObservableObject {
         let all = Self.failoverRing(ConnectionStore.shared.connections, off: ConnectionStore.shared.smartOff, from: s.connection.id)
         guard ConnectionStore.shared.autoFailover, s.connection.isOtherVPN,
               let i = all.firstIndex(where: { $0.id == s.connection.id }), all.count > 1 else { return false }
-        let next = all[(i + 1) % all.count]
+        // The best-scored of the others (Smart Connect's scores), else the next in the list.
+        let nextID = SmartConnect.failoverNext(ring: all.map(\.id), from: s.connection.id) ?? all[(i + 1) % all.count].id
+        let next = all.first { $0.id == nextID } ?? all[(i + 1) % all.count]
         Log.shared.write("[\(s.name)] still down after \(Self.failoverAfter) tries; failing over to \(next.name)", level: .error)
         connect(next)
         session(for: next.id)?.failedOver = true

@@ -2,10 +2,13 @@ import Foundation
 import Combine
 import CryptoKit
 
-/// Smart Connect: tries every VPN the person left switched on (My VPNs and the built-in services), one after the
-/// other, each the way it is set to connect (a saved connection as it is; a built-in service with the place and
-/// protocol of its panel). Through each tunnel that comes up it times a web page and a download, scores it like the
-/// scans of Windscribe do, and leaves the best one connected. Forti is not part of it: that is the company's network.
+/// Smart Connect: scores every VPN the person left switched on (My VPNs and the built-in services) without touching
+/// the Mac's connection, then connects the best one, each the way it is set to connect (a saved connection as it is;
+/// a built-in service with the place and protocol of its panel). The score is a web page and a download, like the
+/// scans of Windscribe. It is quick: a score under 15 minutes old is used as it is, and otherwise one fast round
+/// (a page and the sites the person needs, all VPNs at once) and a 2 s download for the best two. While a VPN is up,
+/// a quiet re-check keeps the scores fresh; it never connects or disconnects anything. Forti is not part of it: that
+/// is the company's network.
 @MainActor
 final class SmartConnect: ObservableObject {
     static let shared = SmartConnect()
@@ -31,7 +34,26 @@ final class SmartConnect: ObservableObject {
         var failure: String?
         /// Where the score comes from when it was not measured just now ("From its scan").
         var note: String?
+        /// When it was measured (nil: before this was kept, so it counts as old).
+        var at: Date?
+        /// The sites from the person's list that did not open through this VPN (nil: not tried).
+        var sitesFailed: [String]?
+        /// The site list that `sitesFailed` is of: a changed list makes a kept score count as old.
+        var sitesTested: [String]?
     }
+
+    /// Sites a VPN has to open, checked in the first, quick round. Fixed, not a setting, and not shown to the user.
+    /// A VPN that cannot open one is tried after the ones that can; a new list makes kept scores count as old.
+    static let requiredSites = ["youtube.com", "x.com", "instagram.com", "telegram.org", "chatgpt.com", "whatsapp.com", "claude.ai", "analytics.google.com"]
+
+    /// A score this young is used without a new check.
+    static let freshFor: TimeInterval = 15 * 60
+    /// The VPN that is up stays unless another one scores at least this many points more.
+    static let margin = 10
+    /// The quiet re-check while a VPN is up.
+    static let rescoreEvery: TimeInterval = 10 * 60
+    /// Side Xrays that run at the same time in the first round.
+    private static let sideLimit = 4
 
     @Published private(set) var running = false
     @Published private(set) var step = ""
@@ -152,27 +174,39 @@ final class SmartConnect: ObservableObject {
     /// First the check, in the background: every VPN gets a score while the Mac's connection stays as it is. Only
     /// then the one change: the best VPN is connected (the next best if it does not come up, and so on).
     private func run(_ list: [Entry]) async -> Outcome {
-        for (i, e) in list.enumerated() {
-            if Task.isCancelled { return .untouched }
-            step = "Checking \(e.name) (\(i + 1) of \(list.count))…"
-            testing = e.id
-            results[e.id] = await check(e)
-        }
+        measuredNow = []
+        await gather(list)
         testing = nil
         if Task.isCancelled { return .untouched }
-        // Best score first; then the ones nothing is known about yet, in the list's order. A VPN whose check failed is out.
-        var order: [Entry] = []
-        var scored = results.filter { $0.value.failure == nil }.map { (id: $0.key, score: $0.value.score, speed: $0.value.speed, web: $0.value.web) }
-        while let best = Self.pick(scored), let e = list.first(where: { $0.id == best }) {
-            order.append(e)
-            scored.removeAll { $0.id == best }
-        }
+        // Best score first (a VPN that opens all of the person's sites before one that does not); then the ones
+        // nothing is known about yet, in the list's order. A VPN whose check failed is out.
+        let scored = results.filter { $0.value.failure == nil }.map { (id: $0.key, score: $0.value.score, speed: $0.value.speed, web: $0.value.web, siteFails: $0.value.sitesFailed?.count ?? 0) }
+        var order: [Entry] = Self.rank(scored).compactMap { id in list.first { $0.id == id } }
         order += list.filter { e in results[e.id]?.failure == nil && !order.contains(e) }
         await refreshBuiltIn()   // the check took a while: "already the best" must be true now
+        // The VPN that is up stays when the best one is not clearly better: no switch for a few points.
+        if let up = upNow(), let first = order.first, first.id != up.id, let m = results[up.id], m.failure == nil,
+           Self.keeps(upScore: m.score, upSiteFails: m.sitesFailed?.count ?? 0,
+                      bestScore: results[first.id]?.score, bestSiteFails: results[first.id]?.sitesFailed?.count ?? 0) {
+            winner = up.id
+            return .kept(up.name)
+        }
         for e in order {
             if Task.isCancelled { return .nothing }
             winner = e.id
             if isUp(e) { return .kept(e.name) }
+            // A score from before may be of a server that has died since: a quick look before the connect.
+            if !e.builtIn, !measuredNow.contains(e.id), let c = store.connection(id: e.id), c.isV2Ray, !vpn.killSwitchActive {
+                step = "Checking \(e.name)…"
+                let (m, side) = await quick(c, sites: [])
+                if let side { stopSide(side) }
+                if Task.isCancelled { return .untouched }
+                if let f = m.failure {
+                    results[e.id] = Measure(failure: f)
+                    forget(e.id)
+                    continue
+                }
+            }
             step = "Connecting to \(e.name)…"
             changed = true
             var (ok, failure) = await connect(e)
@@ -196,46 +230,94 @@ final class SmartConnect: ObservableObject {
 
     /// The best score; the same score: the faster download, then the quicker web page. nil: no VPN has a score.
     nonisolated static func pick(_ all: [(id: UUID, score: Int?, speed: Double?, web: Double?)]) -> UUID? {
-        all.filter { $0.score != nil }.min { a, b in
+        rank(all.map { ($0.id, $0.score, $0.speed, $0.web, 0) }).first
+    }
+
+    /// Every VPN that has a score, best first: the ones that opened all of the person's sites (`siteFails` 0) come
+    /// before the others, then the higher score, the faster download, the quicker web page.
+    nonisolated static func rank(_ all: [(id: UUID, score: Int?, speed: Double?, web: Double?, siteFails: Int)]) -> [UUID] {
+        all.filter { $0.score != nil }.sorted { a, b in
+            if (a.siteFails == 0) != (b.siteFails == 0) { return a.siteFails == 0 }
             if a.score != b.score { return a.score! > b.score! }
             if (a.speed ?? 0) != (b.speed ?? 0) { return (a.speed ?? 0) > (b.speed ?? 0) }
             return (a.web ?? .infinity) < (b.web ?? .infinity)
-        }?.id
+        }.map(\.id)
+    }
+
+    /// True: the VPN that is up stays. It has a score and the best one is not `margin` points above it, or it opens
+    /// at least as many of the person's sites as the best one and scores higher.
+    nonisolated static func keeps(upScore: Int?, upSiteFails: Int, bestScore: Int?, bestSiteFails: Int) -> Bool {
+        guard let u = upScore, let b = bestScore, upSiteFails <= bestSiteFails else { return false }
+        return b < u + margin
+    }
+
+    /// The VPNs a failover can go to, best score first: scored ones by score, the others after them in the ring's
+    /// order from `current` on. `current` itself is left out.
+    nonisolated static func failoverOrder(ring: [UUID], from current: UUID, scores: [UUID: Int]) -> [UUID] {
+        guard let i = ring.firstIndex(of: current) else { return [] }
+        let after = (1..<max(ring.count, 1)).map { ring[(i + $0) % ring.count] }
+        return after.enumerated().sorted { a, b in
+            let (sa, sb) = (scores[a.element] ?? -1, scores[b.element] ?? -1)
+            return sa != sb ? sa > sb : a.offset < b.offset
+        }.map(\.element)
     }
 
     // MARK: One VPN, checked in the background
 
-    /// A score for `e` without changing the Mac's connection:
+    /// How a VPN gets its score without changing the Mac's connection.
+    private enum Plan { case done(Measure), tunnel, probe(Connection) }
+
     /// - the VPN that is up now: measured through its tunnel;
     /// - V2Ray and Outline: a second Xray, a local proxy only, straight to the server over the Wi-Fi or Ethernet;
     /// - Windscribe and Express: the best route of their last scan on this network;
     /// - OpenVPN: what Smart Connect measured the last time it was up on this network (it cannot be tried without its tunnel).
-    private func check(_ e: Entry) async -> Measure {
-        let k = key(e)   // now: a measurement belongs to the network it began on
-        if isUp(e), e.builtIn || vpn.appProxyPort(for: e.id) == nil {
-            // Its traffic to the internet does not go through it: the measurement would be of the bare network.
-            if splitOnly(e.id) { return Measure(failure: "Carries only its own network, not the internet") }
-            let m = await measure(socksPort: nil)
-            if !e.builtIn { remember(m, for: e, key: k) }
+    /// `cache`: a score under `freshFor` old counts as measured now.
+    private func plan(_ e: Entry, cache: Bool) -> Plan {
+        let k = key(e)
+        func fresh() -> Measure? {
+            guard cache, let m = remembered[k], let at = m.at, Date().timeIntervalSince(at) < Self.freshFor,
+                  m.sitesTested == Self.requiredSites else { return nil }
             return m
         }
+        if isUp(e), e.builtIn || vpn.appProxyPort(for: e.id) == nil {
+            // Its traffic to the internet does not go through it: the measurement would be of the bare network.
+            if splitOnly(e.id) { return .done(Measure(failure: "Carries only its own network, not the internet")) }
+            if !e.builtIn, let m = fresh() { return .done(m) }
+            return .tunnel
+        }
         if e.builtIn {
-            guard let s = WindscribeMax.service(for: e.id) else { return Measure(failure: "Not found") }
+            guard let s = WindscribeMax.service(for: e.id) else { return .done(Measure(failure: "Not found")) }
             // The score of the route Connect will take: the best scanned one, or the place and protocol chosen in its panel.
             let chosen = s.target == WindscribeMax.scanned ? s.best.first
                 : s.best.first { $0.city == s.target && (s.proto.isEmpty || ($0.proto == s.proto && (s.port == 0 || $0.port == s.port))) }
-            guard let r = chosen else { return Measure(note: s.target == WindscribeMax.scanned ? "Not scanned yet" : "Its chosen place was not scanned") }
+            guard let r = chosen else { return .done(Measure(note: s.target == WindscribeMax.scanned ? "Not scanned yet" : "Its chosen place was not scanned")) }
             // The same formula as the others (web page and speed, no ping), when the scan measured them.
             let score = r.web == nil && r.speed == nil ? r.score : WindscribeResult.score(ping: nil, loss: nil, jitter: nil, web: r.web, speed: r.speed)
-            return Measure(score: score, speed: r.speed, web: r.web, note: "From its scan")
+            return .done(Measure(score: score, speed: r.speed, web: r.web, note: "From its scan"))
         }
-        guard let c = store.connection(id: e.id) else { return Measure(failure: "Not found") }
-        guard c.isV2Ray else { return remembered[k] ?? Measure(note: "Not tested yet") }
+        guard let c = store.connection(id: e.id) else { return .done(Measure(failure: "Not found")) }
+        guard c.isV2Ray else { return .done(remembered[k] ?? Measure(note: "Not tested yet")) }
         // The block lets only the VPN from before through: a good server would look dead. It is tried by connecting.
-        if vpn.killSwitchActive { return Measure(note: "Not tested: the kill switch is blocking") }
-        let m = await probe(c)
-        remember(m, for: e, key: k)
-        return m
+        if vpn.killSwitchActive { return .done(Measure(note: "Not tested: the kill switch is blocking")) }
+        if let m = fresh() { return .done(m) }
+        return .probe(c)
+    }
+
+    /// The slow, thorough check of one VPN (a page and a 4 s download, one VPN after the other).
+    /// Used by `--check-windscribe smart`, and by Smart Connect when the hidden switch `smartClassic` is on.
+    private func check(_ e: Entry) async -> Measure {
+        let k = key(e)   // now: a measurement belongs to the network it began on
+        switch plan(e, cache: false) {
+        case .done(let m): return m
+        case .tunnel:
+            let m = await measure(socksPort: nil)
+            if !e.builtIn { remember(m, for: e, key: k) }
+            return m
+        case .probe(let c):
+            let m = await probe(c)
+            remember(m, for: e, key: k)
+            return m
+        }
     }
 
     /// The check alone, for `--check-windscribe smart`: every VPN that is on, nothing connected.
@@ -243,6 +325,122 @@ final class SmartConnect: ObservableObject {
         var out: [(String, Measure)] = []
         for e in entries.filter(isOn) { out.append((e.name, await check(e))) }
         return out
+    }
+
+    /// The VPNs measured in this run (the others have a score from before, or none).
+    private var measuredNow: Set<UUID> = []
+
+    /// Fills `results`, quickly. A score under `freshFor` old is used as it is. For the rest, one fast round (a web
+    /// page and the person's sites, every VPN at once), then a 2 s download for the best two only: downloads at the
+    /// same time would share the Mac's line and measure nothing.
+    private func gather(_ list: [Entry]) async {
+        if UserDefaults.standard.bool(forKey: "smartClassic") {
+            for (i, e) in list.enumerated() {
+                if Task.isCancelled { return }
+                step = "Checking \(e.name) (\(i + 1) of \(list.count))…"
+                testing = e.id
+                results[e.id] = await check(e)
+                measuredNow.insert(e.id)
+            }
+            return
+        }
+        var jobs: [(entry: Entry, connection: Connection?)] = []
+        for e in list {
+            switch plan(e, cache: true) {
+            case .done(let m): results[e.id] = m
+            case .tunnel: jobs.append((e, nil))
+            case .probe(let c): jobs.append((e, c))
+            }
+        }
+        guard !jobs.isEmpty else { return }
+        step = "Checking \(jobs.count) VPN\(jobs.count == 1 ? "" : "s")…"
+        let sites = Self.requiredSites
+        // The network and profile each measurement belongs to are those from before the probes began.
+        let keys = Dictionary(uniqueKeysWithValues: jobs.map { ($0.entry.id, key($0.entry)) })
+        let tunnelIDs = Set(jobs.filter { $0.connection == nil }.map(\.entry.id))
+        var round: [UUID: (m: Measure, side: Side?)] = [:]
+        defer { round.values.forEach { if let side = $0.side { stopSide(side) } } }
+        for start in stride(from: 0, to: jobs.count, by: Self.sideLimit) {
+            if Task.isCancelled { return }
+            let got = await withTaskGroup(of: (UUID, Measure, Side?).self) { group -> [(UUID, Measure, Side?)] in
+                for j in jobs[start..<min(start + Self.sideLimit, jobs.count)] {
+                    group.addTask { let r = await self.quick(j.connection, sites: sites); return (j.entry.id, r.0, r.1) }
+                }
+                var all: [(UUID, Measure, Side?)] = []
+                for await r in group { all.append(r) }
+                return all
+            }
+            for (id, m, side) in got { round[id] = (m, side) }
+        }
+        if Task.isCancelled { return }
+        var alive: [(entry: Entry, m: Measure)] = []
+        for j in jobs {
+            guard let r = round[j.entry.id] else { continue }
+            if r.m.failure != nil { results[j.entry.id] = r.m } else { alive.append((j.entry, r.m)) }
+        }
+        // The ones that open the most of the person's sites, then the quickest page, get the download.
+        alive.sort { a, b in
+            let (fa, fb) = (a.m.sitesFailed?.count ?? 0, b.m.sitesFailed?.count ?? 0)
+            return fa != fb ? fa < fb : (a.m.web ?? .infinity) < (b.m.web ?? .infinity)
+        }
+        for (i, a) in alive.enumerated() {
+            let e = a.entry
+            // The VPN that is up always gets its download: without a score it could be left for any other one.
+            guard i < 2 || tunnelIDs.contains(e.id), !Task.isCancelled else {
+                results[e.id] = { var m = a.m; m.note = "Not measured: slower to answer"; return m }()
+                continue
+            }
+            step = "Measuring \(e.name)…"
+            testing = e.id
+            let k = keys[e.id] ?? key(e)
+            let speed = await WindscribeCLI.downloadSpeed(socksPort: round[e.id]?.side?.port, seconds: 2)
+            if Task.isCancelled { return }
+            var m = a.m
+            m.speed = speed
+            m.score = WindscribeResult.score(ping: nil, loss: nil, jitter: nil, web: m.web, speed: speed)
+            results[e.id] = m
+            measuredNow.insert(e.id)
+            if !e.builtIn { remember(m, for: e, key: k) }
+        }
+        // The ones that were not given a download were measured too: the quick look is as fresh as it gets.
+        for a in alive { measuredNow.insert(a.entry.id) }
+        testing = nil
+    }
+
+    /// The first round for one VPN: a web page (twice at most, 2 s each) and the person's sites at the same time.
+    /// `connection` nil: through the Mac's route (the VPN that is up); else through a side Xray, returned so the
+    /// download can use it (the caller stops it).
+    private func quick(_ connection: Connection?, sites: [String]) async -> (Measure, Side?) {
+        var side: Side?
+        if let c = connection {
+            let started = await startSide(c)
+            guard let s = started.side else { return (Measure(failure: started.failure ?? "Xray could not start"), nil) }
+            side = s
+        }
+        let port = side?.port
+        async let blocked = Self.sitesBlocked(sites, socksPort: port)
+        var web = await WindscribeCLI.webResponse(socksPort: port, tries: 1, maxSeconds: 2)
+        // One more try before a server is written off: a single missed page would take a good VPN out of the choice.
+        if web >= WindscribeCLI.webFailedMs, !Task.isCancelled { web = await WindscribeCLI.webResponse(socksPort: port, tries: 1, maxSeconds: 3) }
+        let failed = await blocked
+        // The test page is down but the person's sites answer: the VPN works. A slow page time keeps its score low.
+        if web >= WindscribeCLI.webFailedMs, !sites.isEmpty, failed.count < sites.count { web = 2000 }
+        if web >= WindscribeCLI.webFailedMs {
+            if let side { stopSide(side) }
+            return (Measure(failure: connection == nil ? "No traffic comes through" : "Its server does not answer"), nil)
+        }
+        Log.shared.write("Smart Connect: quick check, web \(Int(web)) ms" + (failed.isEmpty ? "" : ", not open: " + failed.joined(separator: ", ")))
+        return (Measure(web: web, at: Date(), sitesFailed: failed, sitesTested: sites), side)
+    }
+
+    /// The sites that do not open, in the list's order. All at once.
+    private nonisolated static func sitesBlocked(_ sites: [String], socksPort: Int?) async -> [String] {
+        await withTaskGroup(of: (Int, Bool).self) { group in
+            for (i, s) in sites.enumerated() { group.addTask { (i, await WindscribeCLI.opens(s, socksPort: socksPort)) } }
+            var closed: [Int] = []
+            for await (i, ok) in group where !ok { closed.append(i) }
+            return closed.sorted().map { sites[$0] }
+        }
     }
 
     /// Times a web page, then a download, through the Mac's route or a local proxy.
@@ -255,12 +453,17 @@ final class SmartConnect: ObservableObject {
         return Measure(score: WindscribeResult.score(ping: nil, loss: nil, jitter: nil, web: web, speed: speed), speed: speed, web: web)
     }
 
-    /// A V2Ray or Outline server measured through a side Xray (a local proxy only). Also the Quality test of a
-    /// subscription's servers in Settings.
-    func probe(_ c: Connection) async -> Measure {
+    /// A side Xray: a local SOCKS proxy to one V2Ray or Outline server, over the Wi-Fi or Ethernet.
+    private final class Side: @unchecked Sendable {
+        let process: Process
+        let port: Int
+        init(process: Process, port: Int) { self.process = process; self.port = port }
+    }
+
+    private func startSide(_ c: Connection) async -> (side: Side?, failure: String?) {
         let port = V2RayConfig.freePort()
         guard let config = try? V2RayConfig.forProbe(c, port: port, interface: NetworkIdentity.physicalInterface()) else {
-            return Measure(failure: "Its server settings are missing")
+            return (nil, "Its server settings are missing")
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: Setup.bundledXrayPath)
@@ -270,9 +473,8 @@ final class SmartConnect: ObservableObject {
         p.standardInput = input
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return Measure(failure: "Xray could not start") }
+        guard (try? p.run()) != nil else { return (nil, "Xray could not start") }
         probing.insert(p)
-        defer { p.terminate(); probing.remove(p) }
         // An Xray that ended at once must not take FiveT down with it (SIGPIPE, or an exception from the write).
         let w = input.fileHandleForWriting
         _ = fcntl(w.fileDescriptor, F_SETNOSIGPIPE, 1)
@@ -285,12 +487,105 @@ final class SmartConnect: ObservableObject {
             let pid = p.processIdentifier
             listening = await Task.detached { VPNManager.listenerPID(port: port) == pid }.value
         }
-        guard listening else { return Measure(failure: "Xray did not start") }
-        var m = await measure(socksPort: port)
+        guard listening else { p.terminate(); probing.remove(p); return (nil, "Xray did not start") }
+        return (Side(process: p, port: port), nil)
+    }
+
+    private func stopSide(_ side: Side) { side.process.terminate(); probing.remove(side.process) }
+
+    /// A V2Ray or Outline server measured through a side Xray (a local proxy only), the thorough way. Also the
+    /// Quality test of a subscription's servers in Settings.
+    func probe(_ c: Connection) async -> Measure {
+        let started = await startSide(c)
+        guard let side = started.side else { return Measure(failure: started.failure) }
+        defer { stopSide(side) }
+        var m = await measure(socksPort: side.port)
         // One more try before a server is written off: a single missed page would take a good VPN out of the choice.
-        if m.failure != nil, !Task.isCancelled { m = await measure(socksPort: port) }
+        if m.failure != nil, !Task.isCancelled { m = await measure(socksPort: side.port) }
         Log.shared.write("Smart Connect: \(c.name) checked in the background: " + (m.failure ?? "score \(m.score ?? 0), web \(Int(m.web ?? 0)) ms, \(String(format: "%.1f", m.speed ?? 0)) Mbit/s"))
         return m.failure == nil ? m : Measure(failure: "Its server does not answer")
+    }
+
+    // MARK: Quiet re-check while a VPN is up
+
+    private var timer: Timer?
+    private var rescoring = false
+
+    /// Starts the re-check timer (once, at launch).
+    func startBackground() {
+        guard timer == nil else { return }
+        let t = Timer(timeInterval: Self.rescoreEvery, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.rescore() }
+        }
+        t.tolerance = 60
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    /// While a VPN is up: a web page again for every V2Ray, Outline and OpenVPN that has a score, so the scores are
+    /// fresh when Connect is pressed. A small request each (no download: it would cost data on a hotspot). It
+    /// never connects, disconnects or switches anything; a VPN that no longer answers just loses its fresh score.
+    func rescore() async {
+        guard !running, !rescoring, !WindscribeMax.scanActive, !vpn.killSwitchActive, NetworkIdentity.shared.current != nil, upNow() != nil else { return }
+        rescoring = true
+        defer { rescoring = false }
+        for e in entries where isOn(e) && !e.builtIn {
+            if running || Task.isCancelled { return }
+            let k = key(e)
+            guard let old = remembered[k], let speed = old.speed, let c = store.connection(id: e.id) else { continue }
+            var web: Double
+            if isUp(e), vpn.appProxyPort(for: e.id) == nil {
+                if splitOnly(e.id) { continue }
+                web = await WindscribeCLI.webResponse(socksPort: nil, tries: 1, maxSeconds: 3)
+            } else if c.isV2Ray {
+                guard let side = await startSide(c).side else { stale(k); continue }
+                web = await WindscribeCLI.webResponse(socksPort: side.port, tries: 1, maxSeconds: 3)
+                stopSide(side)
+            } else { continue }
+            if running || Task.isCancelled || key(e) != k || upNow() == nil { return }   // a run began, the Mac changed network, or the VPN went down
+            if web >= WindscribeCLI.webFailedMs { stale(k); continue }
+            var m = old
+            m.web = web
+            m.score = WindscribeResult.score(ping: nil, loss: nil, jitter: nil, web: web, speed: speed)
+            m.at = Date()
+            remembered[k] = m
+            saveRemembered()
+        }
+    }
+
+    /// Its score is now too old to be used without a new check.
+    private func stale(_ k: String) {
+        guard var m = remembered[k] else { return }
+        m.at = .distantPast
+        remembered[k] = m
+        saveRemembered()
+    }
+
+    /// Scores kept on this network, for the failover: the best of the others is next.
+    func scores() -> [UUID: Int] {
+        var out: [UUID: Int] = [:]
+        // A score the re-check marked old (the VPN did not answer) does not count.
+        for e in entries where !e.builtIn { if let m = remembered[key(e)], m.at != .distantPast, let s = m.score { out[e.id] = s } }
+        return out
+    }
+
+    /// A VPN that just failed must not look good to the failover: its kept score goes (on this network).
+    func forget(_ id: UUID) {
+        let prefix = "\(NetworkIdentity.shared.current?.key ?? "")|\(id.uuidString)"
+        remembered = remembered.filter { !$0.key.hasPrefix(prefix) }
+        saveRemembered()
+    }
+
+    /// The VPN that fails over takes: the best score of the others, else the next in the ring. Callable from any thread.
+    nonisolated static func failoverNext(ring: [UUID], from current: UUID) -> UUID? {
+        func read() -> UUID? {
+            MainActor.assumeIsolated {
+                let order = failoverOrder(ring: ring, from: current, scores: shared.scores())
+                shared.forget(current)
+                return order.first
+            }
+        }
+        return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
     }
 
     /// Measures a VPN that Smart Connect has just connected without a score, so the next run knows it.
@@ -298,8 +593,12 @@ final class SmartConnect: ObservableObject {
         try? await Task.sleep(nanoseconds: 3_000_000_000)   // a fresh tunnel is slow for a moment
         guard isUp(e), e.builtIn || vpn.appProxyPort(for: e.id) == nil, !splitOnly(e.id) else { return }
         let k = key(e)
-        let m = await measure(socksPort: nil)
+        var m = await measure(socksPort: nil)
         guard m.failure == nil, isUp(e) else { return }
+        // This measurement skips the sites: what the quick round found about them stays.
+        let before = results[e.id] ?? remembered[k]
+        m.sitesFailed = before?.sitesFailed
+        m.sitesTested = before?.sitesTested
         if !running { results[e.id] = m }   // a new run has its own results
         if !e.builtIn { remember(m, for: e, key: k) }
     }
@@ -310,6 +609,11 @@ final class SmartConnect: ObservableObject {
             if i > 0 { try? await Task.sleep(nanoseconds: 2_000_000_000) }
             if Task.isCancelled { return false }
             if await WindscribeCLI.webResponse(socksPort: vpn.appProxyPort(for: e.id)) < WindscribeCLI.webFailedMs { return true }
+        }
+        // The test page may be the one thing that is blocked: one of the person's sites opening is enough.
+        let port = vpn.appProxyPort(for: e.id)
+        for site in Self.requiredSites where !Task.isCancelled {
+            if await WindscribeCLI.opens(site, socksPort: port) { return true }
         }
         return false
     }
@@ -338,9 +642,14 @@ final class SmartConnect: ObservableObject {
         guard m.score != nil, key(e) == k else { return }
         var kept = m
         kept.note = "Measured earlier"
+        kept.at = Date()
         let unmarked = k.components(separatedBy: "|").prefix(2).joined(separator: "|")
         remembered = remembered.filter { !$0.key.hasPrefix(unmarked) }   // the scores of its earlier profiles
         remembered[k] = kept
+        saveRemembered()
+    }
+
+    private func saveRemembered() {
         if let data = try? JSONEncoder().encode(remembered) { try? data.write(to: rememberedURL, options: .atomic) }
     }
 

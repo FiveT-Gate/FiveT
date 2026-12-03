@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if AppRename.renameIfNeeded() { NSApp.terminate(nil); return }
         AppRename.finish()
         installMainMenu()
+        SmartConnect.shared.startBackground()   // keeps the scores of the VPNs fresh while one is up
         // A new menu bar item goes to the left end of the others, which on a Mac with a notch can
         // be behind the notch, and FiveT starts anew after every update. A VPN's status belongs next
         // to Control Center, among the system icons. macOS keeps a named item's place under this key,

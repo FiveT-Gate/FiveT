@@ -281,19 +281,29 @@ enum WindscribeCLI {
 
     /// How long a fresh HTTPS request takes to start answering, in ms: the middle of three tries.
     /// `webFailedMs` when it does not.
-    static func webResponse(socksPort: Int? = nil) async -> Double {
+    /// `tries` 1 and a short `maxSeconds` is the quick form Smart Connect's first round uses.
+    static func webResponse(socksPort: Int? = nil, tries: Int = 3, maxSeconds: Int = 5) async -> Double {
         var times: [Double] = []
-        for i in 0..<3 {
-            if let t = await fetch(webURL, maxSeconds: 5, socksPort: socksPort).firstByteMs { times.append(t) }
+        for i in 0..<tries {
+            if let t = await fetch(webURL, maxSeconds: maxSeconds, socksPort: socksPort).firstByteMs { times.append(t) }
             if times.isEmpty && i == 1 { break }   // two misses in a row: no need to wait for a third
         }
-        return times.count >= 2 ? times.sorted()[times.count / 2] : webFailedMs
+        return times.count >= min(2, tries) ? times.sorted()[times.count / 2] : webFailedMs
+    }
+
+    /// Does `site` answer at all (any HTTP status, even a refusal)? A blocked site resets, times out or has its DNS poisoned.
+    static func opens(_ site: String, socksPort: Int? = nil, maxSeconds: Int = 3) async -> Bool {
+        let proxy = socksPort.map { ["--socks5-hostname", "127.0.0.1:\($0)"] } ?? []
+        let out = await run("/usr/bin/curl", ["-s", "-I", "-o", "/dev/null", "--max-time", "\(maxSeconds)"] + proxy
+                                              + ["-w", "%{http_code}", "https://\(site)/"], timeout: TimeInterval(maxSeconds + 2))
+        let code = out.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return code.count == 3 && code != "000"
     }
 
     /// Download speed in Mbit/s: as much of 25 MB as comes within 4 s (a fixed time, so a fast route is measured at
     /// full speed and a slow one does not hold the test up); 0 when nothing came.
-    static func downloadSpeed(socksPort: Int? = nil) async -> Double {
-        await fetch(speedURL, maxSeconds: 4, socksPort: socksPort).mbps ?? 0
+    static func downloadSpeed(socksPort: Int? = nil, seconds: Int = 4) async -> Double {
+        await fetch(speedURL, maxSeconds: seconds, socksPort: socksPort).mbps ?? 0
     }
 }
 
@@ -469,6 +479,21 @@ enum WindscribeCheck {
         check(SmartConnect.pick([(v1, 80, 20, 300), (v2, 90, 10, 400), (v3, nil, nil, nil)]) == v2, "smart connect: the best score wins")
         check(SmartConnect.pick([(v1, 80, 20, 300), (v2, 80, 40, 400)]) == v2, "smart connect: the same score, the faster download wins")
         check(SmartConnect.pick([(v1, nil, nil, nil)]) == nil, "smart connect: nothing worked, nothing picked")
+        check(SmartConnect.rank([(v1, 90, 50, 100, 1), (v2, 60, 10, 400, 0), (v3, nil, nil, nil, 0)]) == [v2, v1], "smart connect: a VPN that opens all the sites goes first, an unscored one is left out")
+        check(SmartConnect.keeps(upScore: 80, upSiteFails: 0, bestScore: 89, bestSiteFails: 0), "smart connect: 9 points more does not switch")
+        check(!SmartConnect.keeps(upScore: 80, upSiteFails: 0, bestScore: 90, bestSiteFails: 0), "smart connect: 10 points more switches")
+        check(!SmartConnect.keeps(upScore: 95, upSiteFails: 2, bestScore: 60, bestSiteFails: 0) && !SmartConnect.keeps(upScore: nil, upSiteFails: 0, bestScore: 50, bestSiteFails: 0), "smart connect: the VPN that is up stays only if it has a score and opens no fewer sites")
+        check(SmartConnect.failoverOrder(ring: [v1, v2, v3], from: v1, scores: [v3: 70, v2: 40]) == [v3, v2], "failover: the best score of the others first")
+        check(SmartConnect.failoverOrder(ring: [v1, v2, v3], from: v2, scores: [:]) == [v3, v1], "failover: no scores: the next in the ring, as before")
+        check(SmartConnect.failoverOrder(ring: [v1], from: v1, scores: [:]).isEmpty, "failover: a ring of one has nowhere to go")
+        check(SmartConnect.rank([(v1, 60, 10, 400, 1), (v2, 60, 10, 200, 1), (v3, 70, 5, 600, 2)]) == [v3, v2, v1], "smart connect: blocked sites still leave candidates, with web latency breaking score and speed ties")
+        check(SmartConnect.keeps(upScore: 80, upSiteFails: 1, bestScore: 89, bestSiteFails: 1), "smart connect: the same site coverage still uses the score margin")
+        check(SmartConnect.failoverOrder(ring: [v1, v2, v3], from: v2, scores: [v1: 0, v2: 99, v3: 0]) == [v3, v1], "failover: equal scores keep ring order and exclude the current VPN")
+        check(SmartConnect.failoverOrder(ring: [v1, v2], from: v3, scores: [v1: 99]).isEmpty, "failover: a missing current VPN has no successor")
+        let legacyScores = Data(#"{"network|connection":{"score":75,"speed":20,"web":300}}"#.utf8)
+        let legacyMeasure = (try? JSONDecoder().decode([String: SmartConnect.Measure].self, from: legacyScores))?["network|connection"]
+        check(legacyMeasure == SmartConnect.Measure(score: 75, speed: 20, web: 300), "smart connect: a legacy cache decodes without a timestamp or site results")
+        check(WindscribeCLI.parseTransfer("0.200000 125000.000 204").firstByteMs == 200, "transfer: a 204 counts")
         var (f1, f2, f3, forti) = (Connection(), Connection(), Connection(), Connection())
         f1.kind = .v2ray; f2.kind = .v2ray; f3.kind = .openvpn; forti.kind = .fortinet
         check(VPNManager.failoverRing([f1, forti, f2, f3], off: [f2.id], from: f1.id).map(\.id) == [f1.id, f3.id], "failover: skips Forti and a VPN switched off in Smart Connect")

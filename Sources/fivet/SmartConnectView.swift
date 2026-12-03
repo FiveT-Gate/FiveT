@@ -40,7 +40,7 @@ struct SmartConnectTab: View {
             SmartHeader().padding(.horizontal, 20).padding(.top, 16)
             Form {
                 Section {
-                    Text("Checks every VPN that is switched on in the background, then connects the one with the best score.")
+                    Text("Checks every VPN that is switched on in the background, then connects the one with the best score. A score under 15 minutes old is used at once, and while a VPN is up the scores are kept fresh quietly.")
                         .font(.subheadline).foregroundStyle(.secondary)
                     Toggle("Switch VPN if One Fails", isOn: $store.autoFailover)
                 }
@@ -146,6 +146,7 @@ private struct SmartRow: View {
                 Text(f).font(.subheadline).foregroundStyle(.red).lineLimit(1)
             } else {
                 HStack(spacing: 8) {
+                    if let blocked = m.sitesFailed, !blocked.isEmpty { Text("Some sites blocked").foregroundStyle(.orange).lineLimit(1) }
                     if let s = m.speed { Text(String(format: "%.0f Mbit/s", s)).foregroundStyle(.secondary) }
                     if m.score == nil || smart.winner != entry.id, let n = m.note { Text(n).foregroundStyle(.secondary) }
                     if let sc = m.score {
