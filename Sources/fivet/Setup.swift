@@ -63,7 +63,7 @@ enum Setup {
     /// v9 has the kill switch (`ks-on`, `ks-off`): packet filter rules that block the Mac's internet;
     /// v10 lives under FiveT's new identifier (app.fivet): installed through the admin prompt once, and
     /// that install removes what earlier FiveTs kept under theirs.
-    static let resolverHelperVersion = "10"
+    static let resolverHelperVersion = "11"
     /// Written by `ks-on`, removed by `ks-off`: there while the kill switch blocks (its pf enable token).
     static let killSwitchTokenFile = "/var/run/app.fivet.pf"
     /// The first helper that has `refresh`: older ones are replaced through the admin prompt, once.
@@ -205,6 +205,8 @@ enum Setup {
     #        dns-set <tag> <utunN> <ipv4> <nameserver>...   dns-clear <tag>   a full tunnel's DNS as the Mac's
     #        add <domain> <nameserver>...   remove <domain>      split-DNS files in /etc/resolver
     #        ks-on [utunN] <address>...   ks-off      the kill switch: block what leaves the Mac, or stop
+    #        company-routes <pppN> <a.b.c.d/nn>...   a Forti full tunnel narrowed to these networks
+    #        dns-forward <pppN>        that Forti's DNS (pppd's) answered by FiveT's smart DNS, 127.0.0.1:\(SmartDNS.port)
     #        check                     print the version
     #        refresh <path of FiveT.app>   replace this helper and the copies of the programs with the ones in
     #                                  that app, if it is signed with FiveT's certificate and not older
@@ -403,6 +405,45 @@ enum Setup {
         "$ip" "$iface" "$ip" "$key" "$*" "$key" | /usr/sbin/scutil
       exit 0
     fi
+    if [ "$cmd" = "dns-forward" ]; then
+      # pppd publishes the company's DNS as a resolver for every name. FiveT's smart DNS on the loopback takes
+      # its place (same entry, so the same rank): company names get the company's answer, the rest the normal one.
+      iface="${2:-}"
+      case "$iface" in ppp[0-9]|ppp[0-9][0-9]) ;; *) echo "invalid interface" >&2; exit 2;; esac
+      svc=""
+      for k in $(printf 'list State:/Network/Service/[^/]+/IPv4\n' | /usr/sbin/scutil | /usr/bin/awk '{print $4}'); do
+        if printf 'show %s\n' "$k" | /usr/sbin/scutil | /usr/bin/awk -v i="$iface" '$1 == "InterfaceName" && $3 == i { f = 1 } END { exit !f }'; then
+          svc="${k%/IPv4}"; break
+        fi
+      done
+      [ -n "$svc" ] || { echo "ERROR:  no network service for $iface" >&2; exit 3; }
+      printf 'get %s/DNS\nd.add ServerAddresses * 127.0.0.1\nd.add ServerPort # \(SmartDNS.port)\nset %s/DNS\n' "$svc" "$svc" | /usr/sbin/scutil
+      exit 0
+    fi
+    if [ "$cmd" = "company-routes" ]; then
+      # A Forti full tunnel (openfortivpn's two half-internet routes) narrowed to the company: the given
+      # networks go to that ppp interface, then its two half-internet routes go. Only routes on that
+      # interface are touched, and they all disappear with it when the tunnel ends.
+      iface="${2:-}"
+      case "$iface" in ppp[0-9]|ppp[0-9][0-9]) ;; *) echo "invalid interface" >&2; exit 2;; esac
+      shift 2
+      [ $# -ge 1 ] || { echo "no network given" >&2; exit 2; }
+      for net in "$@"; do
+        case "$net" in *[!0-9./]*|*/*/*) echo "invalid network $net" >&2; exit 2;; *.*.*.*/[0-9]|*.*.*.*/[0-9][0-9]) ;; *) echo "invalid network $net" >&2; exit 2;; esac
+      done
+      # A delete is not limited to the interface named: only a half-internet route that is on this one goes.
+      onif() { /usr/sbin/netstat -rn -f inet | /usr/bin/awk -v d="$1" -v i="$iface" '$1 == d && ($4 == i || $5 == i) { f = 1 } END { exit !f }'; }
+      onif 0/1 && onif 128.0/1 || { echo "ERROR:  $iface carries no half-internet routes" >&2; exit 3; }
+      for net in "$@"; do
+        out=$(/sbin/route -q -n add -net "$net" -interface "$iface" 2>&1) || case "$out" in
+          *"File exists"*) ;;
+          *) echo "ERROR:  could not route $net to $iface: $out" >&2; exit 3;;
+        esac
+      done
+      /sbin/route -q -n delete -net 0.0.0.0/1 -interface "$iface" >/dev/null 2>&1 || { echo "ERROR:  could not remove 0.0.0.0/1 from $iface" >&2; exit 3; }
+      /sbin/route -q -n delete -net 128.0.0.0/1 -interface "$iface" >/dev/null 2>&1 || { echo "ERROR:  could not remove 128.0.0.0/1 from $iface" >&2; exit 3; }
+      exit 0
+    fi
     if [ "$cmd" = "ks-on" ] || [ "$cmd" = "ks-off" ]; then
       # The kill switch. While a VPN that carried all traffic is down without its user having switched
       # it off, nothing leaves the Mac except to the Mac itself, the local network (the router, DHCP, a
@@ -579,7 +620,7 @@ enum Setup {
       remove)
         if [ -f "$f" ] && head -n 1 "$f" | grep -q "managed by FiveT"; then rm -f "$f"; fi
         ;;
-      *) echo "usage: run [-v] | ovpn-run [-v] | xray-run | stop <pid> [TERM|KILL] | stopall [TERM|KILL] | dns-set <tag> <utunN> <ipv4> <ns>... | dns-clear <tag> | ks-on [utunN] <address>... | ks-off | add <domain> <ns>... | remove <domain> | check | refresh <app> | selftest" >&2; exit 2;;
+      *) echo "usage: run [-v] | ovpn-run [-v] | xray-run | stop <pid> [TERM|KILL] | stopall [TERM|KILL] | dns-set <tag> <utunN> <ipv4> <ns>... | dns-clear <tag> | ks-on [utunN] <address>... | ks-off | company-routes <pppN> <network>... | dns-forward <pppN> | add <domain> <ns>... | remove <domain> | check | refresh <app> | selftest" >&2; exit 2;;
     esac
 
     """

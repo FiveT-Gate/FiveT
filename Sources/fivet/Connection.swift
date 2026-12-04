@@ -101,6 +101,10 @@ struct Connection: Identifiable, Equatable {
     /// Split DNS: domains (comma/space separated) that must be resolved through the tunnel's
     /// DNS servers while connected, via /etc/resolver/<domain>. See VPNManager.applySplitDNS.
     var dnsDomains: String = ""
+    /// Forti only: when the gateway sends all traffic through the company (no split routes), keep
+    /// only the company's private networks on the tunnel and let everything else go the normal way.
+    /// On by default (2026-12-04): a company DNS answering every name broke YouTube and AI sites on both gateways tested.
+    var companyOnly: Bool = true
     /// History, kept for list_connections and the Settings window.
     var lastConnectedAt: Date? = nil
     var lastError: String? = nil
@@ -291,7 +295,7 @@ struct Connection: Identifiable, Equatable {
 extension Connection: Codable {
     enum CodingKeys: String, CodingKey {
         case id, name, host, port, realm, username, password, totpSecret, otpMode, trustedCert, extraConfig
-        case dnsDomains, lastConnectedAt, lastError, kind, ovpnProfile, acceptedOTP
+        case dnsDomains, companyOnly, lastConnectedAt, lastError, kind, ovpnProfile, acceptedOTP
         case v2rayOutbound, v2rayLink, v2raySubscription, v2rayIranDirect, v2rayServers, v2raySubscriptionUsage
         case trustedCertHost, trustedCertNames, pendingCert, pendingCertHost, pendingCertFirst, pendingCertInfo
     }
@@ -319,6 +323,7 @@ extension Connection: Codable {
         trustedCert = try c.decodeIfPresent(String.self, forKey: .trustedCert) ?? ""
         extraConfig = try c.decodeIfPresent(String.self, forKey: .extraConfig) ?? ""
         dnsDomains = try c.decodeIfPresent(String.self, forKey: .dnsDomains) ?? ""
+        companyOnly = try c.decodeIfPresent(Bool.self, forKey: .companyOnly) ?? true   // saved before the switch existed: on
         lastConnectedAt = try c.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
         lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         trustedCertNames = try c.decodeIfPresent([String].self, forKey: .trustedCertNames) ?? []

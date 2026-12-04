@@ -1018,6 +1018,11 @@ struct ConnectionForm: View {
                 }
                 if connection.kind == .fortinet {
                 Section {
+                    Toggle("Use Forti only for company networks", isOn: $connection.companyOnly)
+                    Text("Keeps Google, YouTube, AI sites and other websites off the company's network and DNS. Forti carries only the company's networks, and FiveT asks the company's DNS first for every name but uses its answer only when it leads into the company's network, so new company sites keep working with no list to keep. If a company website still does not open, turn this off. Takes effect on the next connect.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                Section {
                     DisclosureHeader(title: "Advanced", open: advancedOpen,
                                      help: advancedOpen ? "Hide the advanced settings" : "Show the advanced settings: DNS, the gateway certificate, extra options") {
                         advancedOpen.toggle()

@@ -54,6 +54,10 @@ enum StoreCheck {
     static func runLog() -> Int32 {
         var failed = 0
         func check(_ ok: Bool, _ what: String) { print((ok ? "PASS " : "FAIL ") + what); if !ok { failed += 1 } }
+        // "Use Forti only for company networks": on for a connection saved before the switch existed, kept when saved off.
+        let old = try? JSONDecoder().decode(Connection.self, from: Data(#"{"name":"Old","host":"vpn.example","kind":"fortinet"}"#.utf8))
+        let off = try? JSONDecoder().decode(Connection.self, from: Data(#"{"name":"Off","kind":"fortinet","companyOnly":false}"#.utf8))
+        check(old?.companyOnly == true && off?.companyOnly == false, "company networks only: on by default, off kept")
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fivet-check-log-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let log = Log(directory: dir)

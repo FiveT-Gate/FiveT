@@ -25,6 +25,23 @@ enum NetworkCheck {
         norm("1.2.3.4.5", nil)
         norm("", nil)                           // used to crash: the empty string has no network part
         norm("/24", nil)
+        // netstat's half-internet routes, which "company networks only" looks for.
+        norm("0/1", "0.0.0.0/1")
+        norm("128.0/1", "128.0.0.0/1")
+        // Company networks: the private ranges plus each public IPv4 DNS server as a host; private and IPv6 ones are left out.
+        let nets = VPNManager.companyNetworks(dnsServers: ["10.1.1.1", "185.1.2.3", "fd00::1", "bad"])
+        check(nets == ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "185.1.2.3/32"], "companyNetworks = \(nets)")
+        // Smart DNS wire format: the question round-trips, answers are read past a compressed CNAME, errors give nothing.
+        let q = SmartDNS.aQuery("jira.corp.example")
+        check(SmartDNS.questionName(q) == "jira.corp.example", "smart dns question name = \(SmartDNS.questionName(q) ?? "nil")")
+        var reply = [UInt8](q); reply[2] = 0x81; reply[3] = 0x80; reply[7] = 2      // response, NOERROR, 2 answers
+        reply += [0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xC0, 12]              // CNAME back to the question name
+        reply += [0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 168, 110, 35]     // A 192.168.110.35
+        check(SmartDNS.aRecords(Data(reply)) == ["192.168.110.35"], "smart dns A records = \(SmartDNS.aRecords(Data(reply)))")
+        reply[3] = 0x83                                                            // NXDOMAIN
+        check(SmartDNS.aRecords(Data(reply)).isEmpty, "smart dns ignores an NXDOMAIN reply")
+        check(SmartDNS.isInternational("chat.openai.com") && SmartDNS.isInternational("claude.ai") && !SmartDNS.isInternational("notclaude.ai")
+              && !SmartDNS.isInternational("jira.corp.example"), "smart dns international list matches whole domains only")
         // Membership: network, host, everything, nothing, and a bad entry that must not hide a good one.
         covered("192.168.22.7", ["192.168.22.0/24"], true)
         covered("192.168.23.7", ["192.168.22.0/24"], false)

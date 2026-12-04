@@ -434,6 +434,7 @@ enum MCPTools {
                 "name": ["type": "string", "description": "Connection name as shown by list_connections (case-insensitive; the id also works)."],
                 "timeout_seconds": ["type": "integer", "minimum": 5, "maximum": 300, "default": 60, "description": "How long to wait for the tunnel before returning outcome \"still_connecting\"."],
                 "wait": ["type": "boolean", "default": true, "description": "false returns immediately with outcome \"started\"; poll get_status afterwards."],
+                "company_networks_only": ["type": "boolean", "description": "Forti only: saves the connection's \"Use Forti only for company networks\" switch before connecting (on: when the gateway sends all traffic through the company, only the company's private networks stay on Forti). Applies from this connect; a connection already up keeps its routes until it reconnects."],
              ],
              required: ["name"]),
         tool("smart_connect",
@@ -535,9 +536,15 @@ enum MCPTools {
             let timeout = Double(min(max(intArg(args["timeout_seconds"]) ?? 60, 5), 300))
             let wait = (args["wait"] as? Bool) ?? true
             let conns = onMain { ConnectionStore.shared.connections }
-            guard let c = resolve(raw, in: conns) else {
+            guard var c = resolve(raw, in: conns) else {
                 let names = conns.map { "'\($0.name)'" }.joined(separator: ", ")
                 return result(["outcome": "unknown_connection", "message": "No connection called '\(raw)'. Saved connections: \(names)."], isError: true)
+            }
+            if let only = args["company_networks_only"] as? Bool, c.kind == .fortinet, c.companyOnly != only {
+                c.companyOnly = only
+                let id = c.id
+                onMain { ConnectionStore.shared.mutate(id: id) { $0.companyOnly = only } }
+                Log.shared.write("[mcp] \(c.name): company networks only \(only ? "on" : "off")")
             }
             let before = status(for: c.id)
             if let before, before.phase == .connected {
@@ -1008,6 +1015,7 @@ enum MCPTools {
             // Review New Certificate…); no tool can trust it.
             "certificate_review_needed": c.hasPendingReview,
             "dns_domains": c.dnsDomainList,
+            "company_networks_only": c.kind == .fortinet && c.companyOnly,
             // Failed logins in a row to this connection's gateway. At login_limit_reached FiveT logs
             // in only when the user clicks the connection and confirms: one more failure gets the
             // Mac's internet address banned at the gateway.
@@ -1285,7 +1293,7 @@ enum FiveTCLI {
           status                      current state, tunnel interface, DNS, routes
           list                        saved connections
           connect <name>              connect (a VPN replaces the VPN that is up; Forti stays; waits; idempotent)
-              [--timeout N] [--no-wait]
+              [--timeout N] [--no-wait] [--company-only on|off]
           disconnect [name]           disconnect one connection, or all of them
           log [--lines N] [--level error|info|debug] [--connection NAME]
               [--since ISO-TIME] [--grep TEXT]
@@ -1323,6 +1331,10 @@ enum FiveTCLI {
                 tool = "connect"; params["name"] = name
                 if let t = option("--timeout", in: args) { params["timeout_seconds"] = Int(t) ?? 60 }
                 if args.contains("--no-wait") { params["wait"] = false }
+                if let v = option("--company-only", in: args) {
+                    guard v == "on" || v == "off" else { throw RPCError(2, "--company-only takes on or off") }
+                    params["company_networks_only"] = v == "on"
+                }
             case "disconnect", "down":
                 tool = "disconnect"
                 if let name = args.first, !name.hasPrefix("--") { params["name"] = name }

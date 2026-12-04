@@ -887,6 +887,11 @@ final class VPNManager: ObservableObject {
         ]
         if !c.realm.trimmed.isEmpty { lines.append("realm = \(c.realm.trimmed)") }
         if let otp { lines.append("otp = \(otp)") }
+        // Company networks only: a full tunnel then comes as two half-internet routes on the ppp interface,
+        // which FiveT swaps for the company's networks once it is up (narrowToCompany). The Mac's own
+        // default route is never replaced, so nothing has to be put back if that swap does not happen.
+        // Its DNS goes through FiveT's smart DNS once the tunnel is up (applySmartDNS).
+        if c.companyOnly { lines.append("half-internet-routes = 1") }
         if c.hasPinForGateway { lines.append("trusted-cert = \(c.trustedCert)") }
         let extra = c.extraConfigForOpenfortivpn
         if !extra.isEmpty { lines.append(extra) }   // later lines override earlier ones
@@ -1140,7 +1145,11 @@ final class VPNManager: ObservableObject {
     /// The second half of launchV2Ray: the server's addresses are known, so Xray can start.
     private func startV2Ray(_ c: Connection, in s: TunnelSession, serverIPs: [String: [String]]) {
         // Apps-only: no tunnel at all, just a local proxy the chosen apps are started with.
-        let appsOnly = ConnectionStore.shared.appsOnly
+        // With no app chosen, apps-only would carry nothing while reporting "connected": run the full tunnel instead.
+        let appsOnly = ConnectionStore.shared.appsOnly && !ConnectionStore.shared.vpnApps.isEmpty
+        if ConnectionStore.shared.appsOnly && !appsOnly {
+            Log.shared.write("[\(s.name)] VPN for Chosen Apps is on but no app is chosen: the whole Mac uses the VPN")
+        }
         let tun = appsOnly ? nil : Self.freeTunName()
         if !appsOnly && tun == nil {
             fail(s, "macOS has no free tunnel interface for \(c.name). Restart the Mac, then try again.")
@@ -2336,6 +2345,8 @@ final class VPNManager: ObservableObject {
         // Interfaces the other tunnels own, so the fallback scan never picks one of theirs.
         let taken = Set(live.filter { $0 !== s }.compactMap { $0.status.network?.interface }.filter { !$0.isEmpty })
         let gateway = s.external ? nil : s.connection.endpoint
+        let companyOnly = !s.external && s.connection.kind == .fortinet && s.connection.companyOnly
+        let name = s.name
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self, weak s] in
             var n = seed
             if n.interface.isEmpty { n.interface = Self.findPPPInterface(excluding: taken) ?? "" }
@@ -2347,6 +2358,7 @@ final class VPNManager: ObservableObject {
                 if !dns.isEmpty { n.dnsServers = dns }
                 if !search.isEmpty { n.searchDomains = search }
                 n.routes = Self.routes(via: n.interface, excluding: peer)
+                if companyOnly, let narrowed = Self.narrowToCompany(n, name: name) { n.routes = narrowed }
             }
             // Through the tunnel itself would be a routing loop, not a network to watch.
             if let g = gateway, let outer = Self.outerAddress(toward: g.host, port: g.port), outer.interface != n.interface {
@@ -2364,9 +2376,45 @@ final class VPNManager: ObservableObject {
                 Log.shared.write("[\(tag)] routes: \(n.routes.joined(separator: " "))", level: .debug)
                 // V2Ray: every name already goes to its DNS (set before the check that it carries traffic).
                 if !s.external && !s.connection.isV2Ray { self.applySplitDNS(for: s, servers: n.dnsServers) }
+                if companyOnly { self.applySmartDNS(for: s, network: n) }
                 if !s.external && s.connection.isOpenVPN && n.fullTunnel { self.applyTunnelDNS(for: s, network: n) }
             }
         }
+    }
+
+    /// The company's networks for "Use Forti only for company networks": the private ranges, where
+    /// internal servers live, and the gateway's DNS servers, so company names still resolve.
+    static func companyNetworks(dnsServers: [String]) -> [String] {
+        let privateRanges = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+        let dns = dnsServers.filter { $0.range(of: "^[0-9]{1,3}(\\.[0-9]{1,3}){3}$", options: .regularExpression) != nil
+                                      && !ipv4($0, isCoveredBy: privateRanges) }.map { $0 + "/32" }
+        return privateRanges + dns
+    }
+
+    /// When the gateway sent all traffic through the company (openfortivpn's 0.0.0.0/1 + 128.0.0.0/1 on
+    /// the ppp interface), has the helper put the company's networks there instead. Returns the routes
+    /// over the tunnel afterwards, or nil when nothing was changed (split routes, or no full tunnel).
+    /// Runs off the main thread: the helper goes through sudo.
+    private static func narrowToCompany(_ n: NetworkInfo, name: String) -> [String]? {
+        guard n.interface.hasPrefix("ppp"), n.routes.contains("0.0.0.0/1"), n.routes.contains("128.0.0.0/1") else {
+            if n.interface.hasPrefix("ppp") {
+                Log.shared.write("[\(name)] company networks only: the gateway sent its own routes, used as they are")
+            }
+            return nil
+        }
+        guard (Setup.installedHelperVersion() ?? 0) >= 11 else {
+            Log.shared.write("[\(name)] company networks only needs the newer helper (Settings → General → Install Helper…): all traffic still goes through Forti", level: .error)
+            return nil
+        }
+        let nets = companyNetworks(dnsServers: n.dnsServers)
+        let r = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath, "company-routes", n.interface] + nets)
+        let after = routes(via: n.interface, excluding: n.peerIP)
+        if r.status != 0 || after.contains("0.0.0.0/1") || after.contains("128.0.0.0/1") {
+            Log.shared.write("[\(name)] company networks only: could not narrow the tunnel (\(r.status)): \(r.output.trimmed); all traffic still goes through Forti", level: .error)
+        } else {
+            Log.shared.write("[\(name)] company networks only: Forti carries \(nets.joined(separator: " ")); everything else goes the normal way")
+        }
+        return after
     }
 
     private static func findPPPInterface(excluding taken: Set<String>) -> String? {
@@ -2560,7 +2608,30 @@ final class VPNManager: ObservableObject {
         }
     }
 
+    /// "Company networks only": the company's DNS answers only names that lead into its tunnel (SmartDNS).
+    /// A company DNS answering every name filtered sites (YouTube to the filter page, even with a VPN up) or
+    /// sent AI sites to a company proxy; live test 2026-12-04. Applied on every connect: pppd republishes its
+    /// DNS when the link comes up again.
+    private func applySmartDNS(for s: TunnelSession, network n: NetworkInfo) {
+        let id = s.connection.id.uuidString, name = s.name
+        let servers = n.dnsServers.filter { $0.range(of: "^[0-9]{1,3}(\\.[0-9]{1,3}){3}$", options: .regularExpression) != nil }
+        guard n.interface.hasPrefix("ppp"), !servers.isEmpty else { return }
+        SmartDNS.shared.set(id, SmartDNS.Company(name: name, servers: servers, routes: n.routes))
+        let iface = n.interface
+        dnsQueue.async {
+            let r = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath, "dns-forward", iface])
+            DispatchQueue.main.async {
+                if r.status == 0 {
+                    Log.shared.write("[\(name)] smart dns: \(servers.joined(separator: ", ")) answers only names inside the tunnel; the rest go to the normal DNS")
+                } else {
+                    Log.shared.write("[\(name)] smart dns could not take over the company DNS (\(r.status)): \(r.output.trimmed); the company DNS still answers every name", level: .error)
+                }
+            }
+        }
+    }
+
     private func removeSplitDNS(_ s: TunnelSession) {
+        SmartDNS.shared.set(s.connection.id.uuidString, nil)
         let ds = s.installedResolverDomains
         s.installedResolverDomains = []
         if s.status.splitDNS != nil { s.status.splitDNS = nil }

@@ -31,6 +31,12 @@ struct LogEntry {
 /// they get here unless the "packet traces" setting is on (see VPNManager.handle).
 final class Log {
     static let shared = Log()
+    /// Events only (no debug chatter), in Logs/fivet/journal/fivet.log: a detailed V2Ray log fills the main log's
+    /// 2 x 2 MB in hours, this keeps weeks of connects, failures and smart-DNS summaries for a review before a release.
+    private static let journal: Log = {
+        let dir = shared.fileURL.deletingLastPathComponent().appendingPathComponent("journal", isDirectory: true)
+        return Log(directory: dir)
+    }()
 
     let fileURL: URL
     private let queue = DispatchQueue(label: "fivet.log")
@@ -92,6 +98,7 @@ final class Log {
         let message = message.contains(where: \.isNewline)
             ? message.split(whereSeparator: \.isNewline).joined(separator: " ⏎ ") : message
         let entry = LogEntry(date: Date(), level: level, connection: Log.connection(in: message), message: message)
+        if level >= .info && self === Log.shared { Log.journal.write(message, level: level) }
         queue.async {
             // Dropped in batches: taking one entry off the front of a full array moves the other 1,999
             // every time, and a detailed log can be a few thousand lines a second.

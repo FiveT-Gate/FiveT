@@ -93,6 +93,29 @@ clicking another VPN while one is up switches (the one that is up is disconnecte
 connects: `Switching from outline-2…`). Clicking the connected one disconnects it. The kill switch is the
 VPN's: connecting, disconnecting or losing a Forti connection never lifts or sets it.
 
+## Forti: company networks only
+
+A Forti connection's **Use Forti only for company networks** switch (on by default since 2026-12-04, also for connections saved before it existed) is for gateways that send
+all traffic through the company (no split routes), which breaks Google and AI sites when the company's exit is
+filtered. With it on, openfortivpn gets `half-internet-routes = 1`, so the Mac's default route is never replaced
+and a full tunnel shows up as `0.0.0.0/1` + `128.0.0.0/1` on the ppp interface. A second after the tunnel is up,
+`captureNetwork` has the helper (v11, `company-routes <pppN> <network>...`) add 10.0.0.0/8, 172.16.0.0/12,
+192.168.0.0/16 and a /32 for each public DNS server the gateway sent to that interface, then delete the two half
+routes, only after checking they are on that interface (a route delete on macOS is not limited to one). The routes
+end with the interface. Split routes the gateway sends are used as they are.
+
+DNS is the part that matters in practice (live test 2026-12-04: both test gateways were split tunnel). pppd publishes
+the company's DNS as a supplemental resolver for every name (`SupplementalMatchDomains: ""`, order 100000), which
+outranks the network's and even a V2Ray tunnel's DNS: one company DNS filtered YouTube (even with a VPN up), another
+answered AI sites with a company proxy. With the switch on, the helper (`dns-forward <pppN>`) points that same entry at
+`SmartDNS` (127.0.0.1:5354, a forwarder in FiveT; port 53 needs root). For each name it asks the company DNS (A record,
+decision cached a minute) and uses the company's answer only when it falls inside that Forti's routes; else the reply
+of the primary service's DNS (the VPN's, else the network's). A short list of international services
+(`SmartDNS.international`) always gets the normal answer, because a company proxy address is inside the routes too.
+New company domains need no list: their company answer leads into the tunnel. Limits: UDP only (a truncated answer is
+not retried over TCP); a company name whose company answer is a public address outside the routes gets the public
+answer. The forwarder starts with FiveT, so a Forti left pointing at it after a FiveT restart still resolves names.
+
 ## Kill switch
 
 **Settings → General → VPN Settings → Kill Switch** (off by default) covers connections that carry all of the Mac's
