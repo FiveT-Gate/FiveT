@@ -128,7 +128,7 @@ final class NetBird: ObservableObject {
     // MARK: Connect, disconnect, renew
 
     /// Connect: `netbird up`, with the login typed by FiveT when NetBird asks for one.
-    func connect() { start("Connecting…") { await $0.runLogin(["up", "--no-browser"], doing: "connect") } }
+    func connect() { start("Connecting…") { await $0.runLogin(["up", "--no-browser", "--interface-name", "utun101"], doing: "connect") } }
 
     /// Log in again now, without ending the tunnel.
     func renew(auto: Bool = false) { start("Renewing the login…", animates: !auto) { await $0.runLogin(["login", "--extend", "--no-browser"], doing: "renew") } }

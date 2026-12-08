@@ -56,7 +56,10 @@ struct SmartConnectTab: View {
             .formStyle(.grouped)
         }
         // The built-in services are asked once when the panel opens: "Signed out" and the dots are then true.
-        .task { for m in WindscribeMax.all where !m.scanning && m.busy == nil { await m.refresh() } }
+        .task {
+            for m in WindscribeMax.all where !m.scanning && m.busy == nil { await m.refresh() }
+            if NetBird.shared.busy == nil { await NetBird.shared.refresh() }
+        }
     }
 }
 
@@ -113,9 +116,10 @@ private struct SmartRow: View {
     // The built-in services' own state (connected or not) is shown in the dot.
     @ObservedObject var windscribe = WindscribeMax.windscribe
     @ObservedObject var express = WindscribeMax.express
+    @ObservedObject var netbird = NetBird.shared
 
     private var connected: Bool {
-        entry.builtIn ? WindscribeMax.service(for: entry.id)?.connected == true : vpn.status(for: entry.id)?.phase == .connected
+        entry.id == NetBird.rowID ? netbird.connected : entry.builtIn ? WindscribeMax.service(for: entry.id)?.connected == true : vpn.status(for: entry.id)?.phase == .connected
     }
 
     var body: some View {
