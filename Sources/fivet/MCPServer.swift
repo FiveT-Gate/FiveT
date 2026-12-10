@@ -378,6 +378,9 @@ final class MCPServer: ObservableObject {
         listed under the connection's "DNS domains" (Settings → Connections); add internal domains the \
         gateway does not push. Use resolve and check_reachability to diagnose "VPN up but \
         host unreachable" in one call; they report both the tunnel DNS and the system resolver. \
+        fetch_direct loads one web address over the Mac's Wi-Fi or Ethernet, around the VPN, without turning \
+        the VPN off: only that one request skips it, so use it to test a site directly while every other app \
+        stays on the VPN. \
         get_log returns event lines (info and errors) by default; ask for level "debug" for openfortivpn chatter. \
         get_settings and set_settings read and change the switches (kill switch, failover, Bypass Iranian Websites, apps-only mode and its app list, reconnect, watchdog); unblock_internet lifts a kill switch block; export_settings and import_settings write and read a .fivet backup file (all connections and settings). These protect the user's privacy: change only what they asked for. Lowering protection (kill switch off, apps-only on, Bypass Iranian Websites on, unblock_internet) makes FiveT ask the user in a dialog on the Mac; if they decline, nothing changes. In apps-only mode (V2Ray and Outline) the VPN carries just the chosen apps, which the user starts from FiveT's menu (Open with VPN): the rest of the Mac is not on the VPN, and get_status shows interface "app-proxy".
         smart_connect picks the best VPN for what the user wants to do (calls, gaming, YouTube, streaming, download, upload, chatbots, developer work, office work, social apps, or any sites they name) by testing every VPN switched on in Smart Connect, and connects it; connect=false only ranks them.
@@ -500,6 +503,14 @@ enum MCPTools {
                 "port": ["type": "integer", "minimum": 1, "maximum": 65535, "default": 443],
              ],
              required: ["host"],
+             readOnly: true),
+        tool("fetch_direct",
+             "Load one web address around the VPN, over the Mac's Wi-Fi or Ethernet, without turning the VPN off: only this one request skips the VPN, the rest of the Mac stays on it. Returns the HTTP status, the address connected to, timings, the response headers and the redirect target, so you can test a site directly (is it the site or the VPN?). Redirects are not followed. The host name is looked up through the router's DNS when it answers, else through the Mac's normal DNS (\"dns\" says which).",
+             properties: [
+                "url": ["type": "string", "description": "http or https address, e.g. https://example.com/health. A bare host name means https."],
+                "timeout_seconds": ["type": "integer", "minimum": 1, "maximum": 60, "default": 15],
+             ],
+             required: ["url"],
              readOnly: true),
     ]
 
@@ -763,6 +774,14 @@ enum MCPTools {
             let port = min(max(intArg(args["port"]) ?? 443, 1), 65535)
             let r = NetTools.checkReachability(host: host, port: port, status: mergedStatus())
             return result(r, isError: (r["reachable"] as? Bool) == false)
+
+        case "fetch_direct":
+            guard let raw = (args["url"] as? String)?.trimmed, let url = NetTools.directURL(raw) else {
+                throw RPCError(-32602, "'url' must be an http or https address")
+            }
+            let r = NetTools.fetchDirect(url: url, timeout: min(max(intArg(args["timeout_seconds"]) ?? 15, 1), 60),
+                                         killSwitchBlocking: onMain { VPNManager.shared.killSwitchActive })
+            return result(r, isError: r["error"] != nil)
 
         default:
             throw RPCError(-32602, "Unknown tool: \(name)")
@@ -1177,6 +1196,66 @@ enum NetTools {
             else if sd.domains.contains(where: { host.lowercased().hasSuffix($0) }) { s = "Split DNS is \(sd.state) for \(domain)\(sd.detail.isEmpty ? "" : " (" + sd.detail + ")"); the resolver file may need a few seconds, or the DNS server has no record for this host." }
         }
         return s
+    }
+
+    // MARK: fetch_direct
+
+    /// The address fetch_direct loads: http(s) only, a bare host means https. nil for anything else.
+    static func directURL(_ raw: String) -> URL? {
+        let s = raw.contains("://") ? raw : "https://" + raw
+        guard let u = URL(string: s), let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = u.host, !host.isEmpty, !host.hasPrefix("-") else { return nil }
+        return u
+    }
+
+    /// One HTTP request bound to the Wi-Fi/Ethernet card with curl --interface (seen 2026-12-10: it leaves with
+    /// the ISP's address while a full-tunnel VPN owns the default route). Nothing on the Mac changes.
+    static func fetchDirect(url: URL, timeout: Int, killSwitchBlocking: Bool) -> [String: Any] {
+        var d: [String: Any] = ["url": url.absoluteString]
+        guard let card = NetworkIdentity.physicalInterface() else {
+            d["error"] = "No Wi-Fi or Ethernet with a router: there is no direct path to use."
+            return d
+        }
+        d["interface"] = card
+        if killSwitchBlocking {
+            d["error"] = "The kill switch is blocking the Mac's internet (a VPN dropped), so the direct path is closed too."
+            return d
+        }
+        let host = url.host ?? ""
+        let port = url.port ?? (url.scheme?.lowercased() == "http" ? 80 : 443)
+        var args = ["-sS", "--interface", card, "--proto", "=http,https", "--max-time", String(timeout),
+                    "--connect-timeout", String(min(timeout, 8)), "-o", "/dev/null", "-D", "-",
+                    "-w", "\n__FIVET__ %{http_code} %{remote_ip} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total}"]
+        // shortcut: only the router is asked (it is on the LAN, so off the VPN); a router that does not
+        // answer DNS falls back to the system resolver, which may go through the VPN. Upgrade: DoH over the card.
+        if !isIPv4(host), let router = NetworkIdentity.read()?.routerIP,
+           let ip = query(host: host, server: router).addresses.first {
+            args += ["--resolve", "\(host):\(port):\(ip)"]
+            d["dns"] = "router \(router)"
+        } else {
+            d["dns"] = isIPv4(host) ? "none (IP address)" : "system resolver (may go through the VPN)"
+        }
+        let r = Setup.run("/usr/bin/curl", args + [url.absoluteString])
+        let parts = r.output.components(separatedBy: "\n__FIVET__ ")
+        let headerText = parts[0]
+        let w = parts.count > 1 ? parts[1].split(separator: " ").map(String.init) : []
+        if w.count >= 7, let code = Int(w[0]), code > 0 {
+            d["status"] = code
+            d["remote_ip"] = w[1]
+            func ms(_ s: String) -> Int { Int((Double(s) ?? 0) * 1000) }
+            d["timing_ms"] = ["dns": ms(w[2]), "connect": ms(w[3]), "tls": ms(w[4]), "first_byte": ms(w[5]), "total": ms(w[6])]
+            var headers: [String: String] = [:]
+            for line in headerText.components(separatedBy: "\r\n").dropFirst() {
+                let kv = line.split(separator: ":", maxSplits: 1)
+                if kv.count == 2 { headers[kv[0].lowercased()] = kv[1].trimmingCharacters(in: .whitespaces) }
+            }
+            d["headers"] = headers
+            if let loc = headers["location"] { d["redirect_to"] = loc }
+        } else {
+            let msg = r.output.components(separatedBy: "\n").first { $0.hasPrefix("curl:") } ?? "no answer"
+            d["error"] = "Direct request failed: \(msg)"
+        }
+        return d
     }
 }
 

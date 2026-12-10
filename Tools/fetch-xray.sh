@@ -20,8 +20,8 @@ XRAY_URL=https://github.com/XTLS/Xray-core/releases/download/v$XRAY_VERSION/Xray
 # Iranian and private address ranges (categories "ir" and "private"), 38 KB, from Chocolate4U's
 # Iran-v2ray-rules (GPL-3.0), which publishes a new list every day; GEO_RELEASE is its date and time.
 # release.sh takes the newest one itself (python3 -I Tools/cores.py bump --auto), checked against GitHub's digest.
-GEO_RELEASE=202612071609
-GEO_SHA256=54ba2b37ee28698775b258017fb4de18058ee1281b38029e38a6793e2f7851ae
+GEO_RELEASE=202612091821
+GEO_SHA256=b765fb01ab029a1a23aecd3c591cffedb3975c9836d3c4b6427f263ebb4af50e
 GEO_URL=https://github.com/Chocolate4U/Iran-v2ray-rules/releases/download/$GEO_RELEASE/geoip-lite.dat
 
 DEPS=$PWD/build/deps

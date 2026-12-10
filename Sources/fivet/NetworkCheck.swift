@@ -51,6 +51,13 @@ enum NetworkCheck {
         covered("10.9.9.9", ["bogus", "10.0.0.0/8"], true)
         covered("not-an-address", ["10.0.0.0/8"], false)
         covered("10.0.0.1", [], false)
+        // fetch_direct (MCP) takes only web addresses: anything else would reach curl.
+        for (raw, want) in [("example.com", "https://example.com"), ("http://a.ir/x?y=1", "http://a.ir/x?y=1"),
+                            ("HTTPS://b.com", "HTTPS://b.com"), ("file:///etc/passwd", nil), ("ftp://c.com", nil),
+                            ("https://", nil), ("-o/tmp/x", nil), ("", nil)] as [(String, String?)] {
+            let got = NetTools.directURL(raw)?.absoluteString
+            check(got == want, "directURL(\"\(raw)\") = \(got ?? "nil"), expected \(want ?? "nil")")
+        }
         print(failed == 0 ? "network: all checks passed" : "network: \(failed) check(s) FAILED")
         return failed == 0 ? 0 : 1
     }
