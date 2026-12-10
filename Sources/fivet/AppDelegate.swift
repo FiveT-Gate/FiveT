@@ -70,7 +70,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 .sink { [weak self] _ in self?.refreshIcon() }
                 .store(in: &cancellables)
         }
-        if store.directProxy { DirectProxy.shared.set(on: true) }
+        if store.directProxy { DirectProxy.shared.set(on: true); DirectProxy.shared.arm() }
+        // An update that restarted FiveT took its tunnels down: bring back the ones that were up.
+        if let ids = UserDefaults.standard.stringArray(forKey: "resumeAfterUpdate") {
+            UserDefaults.standard.removeObject(forKey: "resumeAfterUpdate")
+            if store.autoReconnect {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [vpn, store] in
+                    for c in store.connections where ids.contains(c.id.uuidString) { vpn.connect(c) }
+                }
+            }
+        }
         // MCP server for AI assistants: follows the switch in Settings → General → MCP.
         store.$mcpEnabled
             .receive(on: DispatchQueue.main)

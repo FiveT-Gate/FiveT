@@ -33,7 +33,12 @@ final class ConnectionStore: ObservableObject {
     /// V2Ray and Outline: these domains (and their subdomains) also skip the server, like .ir names. Applies at the next connect.
     @Published var bypassDomains: [String] { didSet { persist() } }
     /// Local SOCKS5 proxy on 127.0.0.1:1090 whose connections always leave over Wi-Fi/Ethernet, around the VPN.
-    @Published var directProxy: Bool { didSet { persist(); DirectProxy.shared.set(on: directProxy) } }
+    @Published var directProxy: Bool { didSet {
+        if !directProxy { directProxyUntil = nil }
+        persist(); DirectProxy.shared.set(on: directProxy)
+    } }
+    /// When set, the direct proxy switches itself off at this time (also after a restart of FiveT).
+    @Published var directProxyUntil: Date? { didSet { persist(); DirectProxy.shared.arm() } }
     /// Settings → General → MCP: run the MCP server so assistants can control the app.
     @Published var mcpEnabled: Bool { didSet { persist() } }
     /// Settings → General: download updates in the background and install them when no tunnel is up.
@@ -69,6 +74,7 @@ final class ConnectionStore: ObservableObject {
         var smartOff: Set<UUID> = []
         var bypassDomains: [String] = []
         var directProxy: Bool = false
+        var directProxyUntil: Date?
         var bypassIran: Bool?   // nil: a file from before this was one setting for all connections
         var mcpEnabled: Bool = true
         var autoUpdate: Bool = true
@@ -79,7 +85,7 @@ final class ConnectionStore: ObservableObject {
         var ssoCodes: [SSOEntry]?
 
         private enum CodingKeys: String, CodingKey {
-            case version, showNameInMenuBar, verboseLogging, verbosePackets, autoReconnect, watchdog, killSwitch, autoFailover, appsOnly, vpnApps, smartOff, bypassIran, bypassDomains, directProxy, mcpEnabled, autoUpdate, connections, ssoCodes
+            case version, showNameInMenuBar, verboseLogging, verbosePackets, autoReconnect, watchdog, killSwitch, autoFailover, appsOnly, vpnApps, smartOff, bypassIran, bypassDomains, directProxy, directProxyUntil, mcpEnabled, autoUpdate, connections, ssoCodes
         }
         /// One list entry that decodes to nil instead of failing the whole file.
         private struct Lossy: Decodable {
@@ -104,6 +110,7 @@ final class ConnectionStore: ObservableObject {
             bypassIran = try c.decodeIfPresent(Bool.self, forKey: .bypassIran)
             bypassDomains = try c.decodeIfPresent([String].self, forKey: .bypassDomains) ?? []
             directProxy = try c.decodeIfPresent(Bool.self, forKey: .directProxy) ?? false
+            directProxyUntil = try? c.decodeIfPresent(Date.self, forKey: .directProxyUntil)
             mcpEnabled = try c.decodeIfPresent(Bool.self, forKey: .mcpEnabled) ?? true
             autoUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoUpdate) ?? true
             // One connection FiveT cannot read (written by a newer version, say) must not cost the others.
@@ -170,6 +177,7 @@ final class ConnectionStore: ObservableObject {
         bypassIran = loaded.bypassIran ?? (v2ray.isEmpty || v2ray.contains(where: \.v2rayIranDirect))
         bypassDomains = loaded.bypassDomains
         directProxy = loaded.directProxy
+        directProxyUntil = loaded.directProxyUntil
         mcpEnabled = loaded.mcpEnabled
         autoUpdate = loaded.autoUpdate
         isLoading = false
@@ -216,6 +224,7 @@ final class ConnectionStore: ObservableObject {
         f.bypassIran = bypassIran
         f.bypassDomains = bypassDomains
         f.directProxy = directProxy
+        f.directProxyUntil = directProxyUntil
         f.mcpEnabled = mcpEnabled
         f.autoUpdate = autoUpdate
         f.connections = connections
@@ -276,6 +285,7 @@ final class ConnectionStore: ObservableObject {
         bypassIran = f.bypassIran ?? bypassIran
         bypassDomains = f.bypassDomains
         directProxy = f.directProxy
+        directProxyUntil = f.directProxyUntil
         mcpEnabled = f.mcpEnabled
         autoUpdate = f.autoUpdate
         Log.shared.write("imported a .fivet file: \(added) connection(s) added, \(replaced) replaced, \(f.unreadable) unreadable")

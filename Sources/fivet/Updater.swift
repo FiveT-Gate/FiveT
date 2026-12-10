@@ -363,6 +363,9 @@ final class Updater: NSObject, ObservableObject {
         Log.shared.write("update \(release.version) installed at \(target.path); "
                          + (relaunch ? "relaunching" : "it starts next time"))
         guard relaunch else { return }
+        // Quitting disconnects the tunnels: note which were up so the new version brings them back.
+        let up = DispatchQueue.main.sync { VPNManager.shared.sessions.filter { $0.phase == .connected }.compactMap(\.connectionID) }
+        if !up.isEmpty { UserDefaults.standard.set(up.map(\.uuidString), forKey: "resumeAfterUpdate") }
 
         // Relaunch once this process has gone (quitting disconnects the VPN cleanly first).
         // FIVET_SOCKET / FIVET_UPDATE_URL / FIVET_DATA_DIR are passed along so a test copy stays a

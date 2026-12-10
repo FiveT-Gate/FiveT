@@ -10,6 +10,20 @@ final class DirectProxy {
     static let port: UInt16 = 1090
     private var listenFD: Int32 = -1
     private let lock = NSLock()
+    private var offTimer: DispatchWorkItem?
+
+    /// (Re)starts the switch-off timer from `directProxyUntil`; an expired time switches the proxy off now. Main thread.
+    func arm() {
+        offTimer?.cancel(); offTimer = nil
+        let st = ConnectionStore.shared
+        guard st.directProxy, let until = st.directProxyUntil else { return }
+        let off = DispatchWorkItem {
+            Log.shared.write("[direct-proxy] time is up, switching it off")
+            st.directProxy = false
+        }
+        offTimer = off
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, until.timeIntervalSinceNow), execute: off)
+    }
     var running: Bool { lock.lock(); defer { lock.unlock() }; return listenFD >= 0 }
 
     /// Starts or stops the listener; returns an error text when it cannot listen.

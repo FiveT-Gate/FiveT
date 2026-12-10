@@ -399,7 +399,7 @@ final class MCPServer: ObservableObject {
             Log.shared.write("[mcp] initialize from \(session.clientName) (protocol \(requested) → \(version))", level: .debug)
             return [
                 "protocolVersion": version,
-                "capabilities": ["tools": ["listChanged": false]],
+                "capabilities": ["tools": ["listChanged": true]],
                 "serverInfo": ["name": "fivet", "title": "FiveT VPN", "version": MCPPaths.appVersion],
                 "instructions": Self.instructions,
             ]
@@ -462,6 +462,7 @@ enum MCPTools {
              properties: [
                 "kill_switch": ["type": "boolean"], "bypass_iranian_websites": ["type": "boolean"],
                 "bypass_domains": ["type": "array", "items": ["type": "string"], "description": "Domains (and their subdomains) that skip the V2Ray/Outline server like .ir names, e.g. [\"example.com\"]. Replaces the whole list; applies at the next connect."],
+                "direct_proxy_minutes": ["type": "integer", "minimum": 1, "maximum": 240, "description": "With direct_proxy true: switch the proxy off by itself after this many minutes (also after FiveT restarts), so a crashed test cannot leave it open. Always give it."],
                 "direct_proxy": ["type": "boolean", "description": "Run a local SOCKS5 proxy on 127.0.0.1:1090 whose connections always leave over Wi-Fi/Ethernet, around the VPN (for Lighthouse: --chrome-flags=\"--proxy-server=socks5://127.0.0.1:1090\")."], "failover": ["type": "boolean"],
                 "apps_only": ["type": "boolean", "description": "Switching it restarts a V2Ray or Outline tunnel that is up in the other mode."],
                 "vpn_apps": ["type": "array", "items": ["type": "string"]],
@@ -675,6 +676,12 @@ enum MCPTools {
                 }
                 apps = list
             }
+            var minutes: Int?
+            if args["direct_proxy_minutes"] != nil {
+                guard let m = intArg(args["direct_proxy_minutes"]), (1...240).contains(m) else { throw RPCError(-32602, "'direct_proxy_minutes' must be 1 to 240") }
+                guard args["direct_proxy"] as? Bool == true else { throw RPCError(-32602, "'direct_proxy_minutes' needs \"direct_proxy\": true in the same call") }
+                minutes = m
+            }
             var domains: [String]?
             if let raw = args["bypass_domains"] {
                 guard let list = raw as? [String] else { throw RPCError(-32602, "'bypass_domains' must be a list of domain names") }
@@ -695,7 +702,7 @@ enum MCPTools {
                 guard let v = args[key] as? Bool else { throw RPCError(-32602, "'\(key)' must be true or false") }
                 values.append((key, path, v))
             }
-            guard !values.isEmpty || apps != nil || domains != nil else { throw RPCError(-32602, "give at least one setting to change (see get_settings)") }
+            guard !values.isEmpty || apps != nil || domains != nil || minutes != nil else { throw RPCError(-32602, "give at least one setting to change (see get_settings)") }
             // Lowering protection from outside the app (an assistant, the command line) needs the user's yes,
             // asked by FiveT itself, so a prompt-injected assistant cannot switch it off on its own.
             // What lowers protection, read from the settings as they are at this moment (main thread).
@@ -705,13 +712,16 @@ enum MCPTools {
                 if let domains, !Set(domains).isSubset(of: Set(st.bypassDomains)) {
                     out.append(("bypass_domains", "send \(Set(domains).subtracting(st.bypassDomains).sorted().joined(separator: ", ")) around the VPN"))
                 }
+                if let minutes, st.directProxy {
+                    out.append(("direct_proxy_minutes", "keep the local direct proxy (127.0.0.1:1090, skips the VPN) open for \(minutes) minutes"))
+                }
                 return out + values.compactMap { key, path, v in
                     guard st[keyPath: path] != v else { return nil }
                     switch (key, v) {
                     case ("kill_switch", false): return (key, "turn the Kill Switch off")
                     case ("apps_only", true): return (key, "put only the chosen apps on the VPN (the rest of the Mac stops using it)")
                     case ("bypass_iranian_websites", true): return (key, "send Iranian websites around the VPN")
-                    case ("direct_proxy", true): return (key, "open a local proxy on 127.0.0.1:1090 whose traffic skips the VPN")
+                    case ("direct_proxy", true): return (key, "open a local proxy on 127.0.0.1:1090 whose traffic skips the VPN" + (minutes.map { " for \($0) minutes" } ?? ""))
                     default: return nil
                     }
                 }
@@ -733,6 +743,10 @@ enum MCPTools {
                     if key == "apps_only" { VPNManager.shared.appsModeChanged() }
                 }
                 if let apps, apps != st.vpnApps { st.vpnApps = apps; changed.append("vpn_apps") }
+                if let minutes {
+                    st.directProxyUntil = Date().addingTimeInterval(Double(minutes) * 60)
+                    changed.append("direct_proxy_minutes")
+                }
                 if let domains, domains != st.bypassDomains { st.bypassDomains = domains; changed.append("bypass_domains") }
                 return changed
             }
@@ -857,6 +871,7 @@ enum MCPTools {
                 "apps_only": st.appsOnly, "vpn_apps": st.vpnApps, "auto_reconnect": st.autoReconnect,
                 "watchdog": st.watchdog, "show_name_in_menu_bar": st.showNameInMenuBar,
                 "bypass_domains": st.bypassDomains, "direct_proxy": st.directProxy,
+                "direct_proxy_until": st.directProxyUntil.map { MCPJSON.iso.string(from: $0) } ?? NSNull(),
                 "direct_proxy_address": st.directProxy ? "socks5://127.0.0.1:\(DirectProxy.port)" : NSNull()]
     }
 
@@ -1365,39 +1380,94 @@ enum MCPSocket {
 /// Runs when the binary is started with `--mcp`: no windows, no menu bar, just stdin/stdout
 /// forwarded to the app's socket. Starts FiveT.app first if it is not running.
 enum MCPBridge {
+    private final class State {
+        let lock = NSLock()
+        var sock: Int32
+        var initLine: Data?      // the client's `initialize` and `notifications/initialized`, replayed to a restarted app
+        var initedLine: Data?
+        var stdinDone = false
+        init(sock: Int32) { self.sock = sock }
+    }
+
+    /// Forwards lines between the assistant (stdin/stdout) and the app. When the app goes away (an update
+    /// restarts it) the bridge waits for the new one, repeats the handshake silently and tells the assistant
+    /// `notifications/tools/list_changed`, so it reads the new version's tool list instead of keeping the old one.
     static func run() -> Int32 {
         signal(SIGPIPE, SIG_IGN)
-        let sock = MCPSocket.connectOrLaunch()
-        guard sock >= 0 else { return 1 }
+        let first = MCPSocket.connectOrLaunch()
+        guard first >= 0 else { return 1 }
+        let st = State(sock: first)
         let t = Thread {
-            pump(from: 0, to: sock)
-            shutdown(sock, SHUT_WR)   // stdin closed: tell the app we are done, keep reading replies
+            var r = LineReader(fd: 0)
+            while let line = r.nextLine() {
+                let method = ((try? JSONSerialization.jsonObject(with: line)) as? [String: Any])?["method"] as? String
+                st.lock.lock()
+                if method == "initialize" { st.initLine = line }
+                if method == "notifications/initialized" { st.initedLine = line }
+                st.lock.unlock()
+                forward(line, st)
+            }
+            st.lock.lock(); st.stdinDone = true; let fd = st.sock; st.lock.unlock()
+            shutdown(fd, SHUT_WR)   // stdin closed: tell the app we are done, keep reading replies
         }
         t.name = "fivet.mcp.stdin"
         t.start()
-        pump(from: sock, to: 1)
-        return 0
+        while true {
+            st.lock.lock(); let fd = st.sock; st.lock.unlock()
+            var reader = LineReader(fd: fd)
+            while let line = reader.nextLine() {
+                // The reply to our own repeated handshake is not for the assistant.
+                if (((try? JSONSerialization.jsonObject(with: line)) as? [String: Any])?["id"] as? String) == "fivet-resync" { continue }
+                writeAll(1, line + [0x0A])
+            }
+            st.lock.lock(); let done = st.stdinDone; st.lock.unlock()
+            close(fd)
+            if done { return 0 }
+            // The app went away while the assistant is still here: wait for the new one (up to ~40 s).
+            var next: Int32 = -1
+            for _ in 0..<3 where next < 0 { next = MCPSocket.connectOrLaunch() }
+            guard next >= 0 else { return 0 }
+            st.lock.lock()
+            st.sock = next
+            let hello = st.initLine, inited = st.initedLine
+            st.lock.unlock()
+            if let hello, var obj = (try? JSONSerialization.jsonObject(with: hello)) as? [String: Any] {
+                obj["id"] = "fivet-resync"
+                if let d = MCPJSON.data(obj) { writeAll(next, d + [0x0A]) }
+                if let inited { writeAll(next, inited + [0x0A]) }
+                if let d = MCPJSON.data(["jsonrpc": "2.0", "method": "notifications/tools/list_changed"]) { writeAll(1, d + [0x0A]) }
+            }
+        }
     }
 
-    private static func pump(from src: Int32, to dst: Int32) {
-        var buf = [UInt8](repeating: 0, count: 65536)
-        while true {
-            let n = read(src, &buf, buf.count)
-            if n < 0 && errno == EINTR { continue }
-            if n <= 0 { return }
-            // Note: `&buf[off]` would pass a pointer to a 1-byte temporary, not into the array.
-            var off = 0
-            var failed = false
-            buf.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { failed = true; return }
-                while off < n {
-                    let w = write(dst, base + off, n - off)
-                    if w < 0 && errno == EINTR { continue }
-                    if w <= 0 { failed = true; return }
-                    off += w
+    /// One assistant line to the app; if the app just went away, once more to the next one.
+    private static func forward(_ line: Data, _ st: State) {
+        for attempt in 0..<2 {
+            st.lock.lock(); let fd = st.sock; st.lock.unlock()
+            if writeAll(fd, line + [0x0A]) { return }
+            if attempt == 0 {
+                let deadline = Date().addingTimeInterval(45)
+                while Date() < deadline {
+                    st.lock.lock(); let changed = st.sock != fd; st.lock.unlock()
+                    if changed { break }
+                    Thread.sleep(forTimeInterval: 0.2)
                 }
             }
-            if failed { return }
+        }
+    }
+
+    @discardableResult
+    private static func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            var off = 0
+            while off < data.count {
+                let w = write(fd, base + off, data.count - off)
+                if w < 0 && errno == EINTR { continue }
+                if w <= 0 { return false }
+                off += w
+            }
+            return true
         }
     }
 }
