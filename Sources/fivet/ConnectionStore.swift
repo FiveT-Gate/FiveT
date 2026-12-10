@@ -30,10 +30,25 @@ final class ConnectionStore: ObservableObject {
     @Published var smartOff: Set<UUID> { didSet { persist() } }
     /// V2Ray and Outline: .ir names and Iranian addresses skip the server and go direct.
     @Published var bypassIran: Bool { didSet { persist() } }
+    /// V2Ray and Outline: these domains (and their subdomains) also skip the server, like .ir names. Applies at the next connect.
+    @Published var bypassDomains: [String] { didSet { persist() } }
+    /// Local SOCKS5 proxy on 127.0.0.1:1090 whose connections always leave over Wi-Fi/Ethernet, around the VPN.
+    @Published var directProxy: Bool { didSet { persist(); DirectProxy.shared.set(on: directProxy) } }
     /// Settings → General → MCP: run the MCP server so assistants can control the app.
     @Published var mcpEnabled: Bool { didSet { persist() } }
     /// Settings → General: download updates in the background and install them when no tunnel is up.
     @Published var autoUpdate: Bool { didSet { persist() } }
+
+    /// A host name for bypass_domains: lower case, letters/digits/hyphens in dot-separated labels, at least one dot.
+    static func cleanDomain(_ raw: String) -> String? {
+        let d = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        let labels = d.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2, d.count <= 253, labels.allSatisfy({ l in
+            !l.isEmpty && l.count <= 63 && !l.hasPrefix("-") && !l.hasSuffix("-")
+                && l.unicodeScalars.allSatisfy { ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "-" }
+        }) else { return nil }
+        return d
+    }
 
     let directory: URL
     let fileURL: URL
@@ -52,6 +67,8 @@ final class ConnectionStore: ObservableObject {
         var appsOnly: Bool = false
         var vpnApps: [String] = []
         var smartOff: Set<UUID> = []
+        var bypassDomains: [String] = []
+        var directProxy: Bool = false
         var bypassIran: Bool?   // nil: a file from before this was one setting for all connections
         var mcpEnabled: Bool = true
         var autoUpdate: Bool = true
@@ -62,7 +79,7 @@ final class ConnectionStore: ObservableObject {
         var ssoCodes: [SSOEntry]?
 
         private enum CodingKeys: String, CodingKey {
-            case version, showNameInMenuBar, verboseLogging, verbosePackets, autoReconnect, watchdog, killSwitch, autoFailover, appsOnly, vpnApps, smartOff, bypassIran, mcpEnabled, autoUpdate, connections, ssoCodes
+            case version, showNameInMenuBar, verboseLogging, verbosePackets, autoReconnect, watchdog, killSwitch, autoFailover, appsOnly, vpnApps, smartOff, bypassIran, bypassDomains, directProxy, mcpEnabled, autoUpdate, connections, ssoCodes
         }
         /// One list entry that decodes to nil instead of failing the whole file.
         private struct Lossy: Decodable {
@@ -85,6 +102,8 @@ final class ConnectionStore: ObservableObject {
             vpnApps = try c.decodeIfPresent([String].self, forKey: .vpnApps) ?? []
             smartOff = try c.decodeIfPresent(Set<UUID>.self, forKey: .smartOff) ?? []
             bypassIran = try c.decodeIfPresent(Bool.self, forKey: .bypassIran)
+            bypassDomains = try c.decodeIfPresent([String].self, forKey: .bypassDomains) ?? []
+            directProxy = try c.decodeIfPresent(Bool.self, forKey: .directProxy) ?? false
             mcpEnabled = try c.decodeIfPresent(Bool.self, forKey: .mcpEnabled) ?? true
             autoUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoUpdate) ?? true
             // One connection FiveT cannot read (written by a newer version, say) must not cost the others.
@@ -149,6 +168,8 @@ final class ConnectionStore: ObservableObject {
         // It used to be set per connection: on, unless every V2Ray connection had it off.
         let v2ray = loaded.connections.filter(\.isV2Ray)
         bypassIran = loaded.bypassIran ?? (v2ray.isEmpty || v2ray.contains(where: \.v2rayIranDirect))
+        bypassDomains = loaded.bypassDomains
+        directProxy = loaded.directProxy
         mcpEnabled = loaded.mcpEnabled
         autoUpdate = loaded.autoUpdate
         isLoading = false
@@ -193,6 +214,8 @@ final class ConnectionStore: ObservableObject {
         f.vpnApps = vpnApps
         f.smartOff = smartOff
         f.bypassIran = bypassIran
+        f.bypassDomains = bypassDomains
+        f.directProxy = directProxy
         f.mcpEnabled = mcpEnabled
         f.autoUpdate = autoUpdate
         f.connections = connections
@@ -251,6 +274,8 @@ final class ConnectionStore: ObservableObject {
         vpnApps = f.vpnApps
         smartOff = f.smartOff
         bypassIran = f.bypassIran ?? bypassIran
+        bypassDomains = f.bypassDomains
+        directProxy = f.directProxy
         mcpEnabled = f.mcpEnabled
         autoUpdate = f.autoUpdate
         Log.shared.write("imported a .fivet file: \(added) connection(s) added, \(replaced) replaced, \(f.unreadable) unreadable")

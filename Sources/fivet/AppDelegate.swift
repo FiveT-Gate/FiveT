@@ -70,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 .sink { [weak self] _ in self?.refreshIcon() }
                 .store(in: &cancellables)
         }
+        if store.directProxy { DirectProxy.shared.set(on: true) }
         // MCP server for AI assistants: follows the switch in Settings → General → MCP.
         store.$mcpEnabled
             .receive(on: DispatchQueue.main)

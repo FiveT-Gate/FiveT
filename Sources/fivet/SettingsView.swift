@@ -1404,6 +1404,12 @@ struct GeneralTab: View {
                 Toggle("Bypass Iranian Websites", isOn: $store.bypassIran)
                 Text("Iranian sites connect directly, without the VPN.")
                     .font(.subheadline).foregroundStyle(.secondary)
+                BypassDomainsField()
+                Text("These sites (and their subdomains) skip the VPN like Iranian ones, for V2Ray and Outline. Applies at the next connect.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                Toggle("Direct proxy for tools (127.0.0.1:1090)", isOn: $store.directProxy)
+                Text("A local SOCKS5 proxy that always goes around the VPN, for testing a whole page directly (Lighthouse: --proxy-server=socks5://127.0.0.1:1090). Off unless you need it.")
+                    .font(.subheadline).foregroundStyle(.secondary)
             }
             Section("Updates") {
                 UpdateRow()
@@ -1621,5 +1627,21 @@ struct SubscriptionUsageTiles: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(10)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+/// Edits the domain list as text; saved on Return or when the field loses focus, so half-typed names are never stored.
+private struct BypassDomainsField: View {
+    @ObservedObject private var store = ConnectionStore.shared
+    @ViewState private var text = ConnectionStore.shared.bypassDomains.joined(separator: ", ")
+    var body: some View {
+        TextField("Bypass Domains (comma separated)", text: $text)
+            .onSubmit(save)
+            .onDisappear(perform: save)
+    }
+    private func save() {
+        let list = text.split(whereSeparator: { ",; \n".contains($0) }).compactMap { ConnectionStore.cleanDomain(String($0)) }
+        if list != store.bypassDomains { store.bypassDomains = list }
+        text = list.joined(separator: ", ")
     }
 }

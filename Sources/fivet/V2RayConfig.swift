@@ -858,10 +858,11 @@ enum V2RayConfig {
         if !direct.isEmpty { rules.append(["ip": direct, "outboundTag": "direct"]) }
         var servers: [Any] = []
         if ConnectionStore.shared.bypassIran {
-            rules.append(["domain": ["domain:ir"], "outboundTag": "direct"])
+            let doms = ["domain:ir"] + ConnectionStore.shared.bypassDomains.map { "domain:" + $0 }
+            rules.append(["domain": doms, "outboundTag": "direct"])
             rules.append(["ip": ["ext:geoip-lite.dat:ir"], "outboundTag": "direct"])
             if let local = localDNS.first {
-                servers.append(["address": local, "domains": ["domain:ir"], "skipFallback": true])
+                servers.append(["address": local, "domains": doms, "skipFallback": true])
             }
         }
         servers += remoteDNS

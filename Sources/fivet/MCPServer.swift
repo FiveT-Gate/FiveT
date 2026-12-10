@@ -427,6 +427,7 @@ enum MCPTools {
     static let definitions: [[String: Any]] = [
         tool("get_status",
              "Current VPN state (disconnected / connecting / connected / disconnecting), which connection, uptime, progress detail, last error, and once connected the network facts: interface, tunnel IP, DNS servers, search domains, routes pushed by the gateway, the Mac's own interface and address the tunnel runs over (outer_interface / outer_ip; when that address disappears, e.g. on a move to another Wi-Fi network, FiveT reconnects the tunnel, or disconnects it when auto-reconnect is off), and split-DNS state. The top level describes one tunnel (one that is changing state first, else the most recently connected); \"sessions\" lists every tunnel the same way and \"active_connections\" their names. \"kill_switch_blocking\" is true while the kill switch blocks the Mac's internet because a VPN dropped.",
+             properties: ["exit_ip": ["type": "boolean", "default": false, "description": "true also asks checkip.amazonaws.com twice (an outside request: that service sees the Mac's address): the normal way (\"exit_ip.vpn\", the address through the VPN) and over Wi-Fi/Ethernet around the VPN (\"exit_ip.direct\")."]],
              readOnly: true),
         tool("list_connections",
              "The saved VPN connections: name, gateway, username, one-time-code mode, split-DNS domains, last successful connect time, last error, and each one's state (one Forti connection and one VPN can be connected together; two VPNs cannot). Never includes passwords.",
@@ -459,7 +460,9 @@ enum MCPTools {
         tool("set_settings",
              "Change the switches get_settings lists: only the ones given. These protect the user's privacy (the kill switch, apps-only), so change only what the user asked for, and say what you changed. vpn_apps replaces the whole list; give full paths such as /Applications/Claude.app. Passwords, certificate trust, connections and updates are not available here: the user does those in FiveT. Turning protection on needs nothing; lowering it (kill_switch off, apps_only on, bypass_iranian_websites on) makes FiveT ask the user in a dialog on the Mac, and nothing changes unless they allow it.",
              properties: [
-                "kill_switch": ["type": "boolean"], "bypass_iranian_websites": ["type": "boolean"], "failover": ["type": "boolean"],
+                "kill_switch": ["type": "boolean"], "bypass_iranian_websites": ["type": "boolean"],
+                "bypass_domains": ["type": "array", "items": ["type": "string"], "description": "Domains (and their subdomains) that skip the V2Ray/Outline server like .ir names, e.g. [\"example.com\"]. Replaces the whole list; applies at the next connect."],
+                "direct_proxy": ["type": "boolean", "description": "Run a local SOCKS5 proxy on 127.0.0.1:1090 whose connections always leave over Wi-Fi/Ethernet, around the VPN (for Lighthouse: --chrome-flags=\"--proxy-server=socks5://127.0.0.1:1090\")."], "failover": ["type": "boolean"],
                 "apps_only": ["type": "boolean", "description": "Switching it restarts a V2Ray or Outline tunnel that is up in the other mode."],
                 "vpn_apps": ["type": "array", "items": ["type": "string"]],
                 "auto_reconnect": ["type": "boolean"], "watchdog": ["type": "boolean"], "show_name_in_menu_bar": ["type": "boolean"],
@@ -509,6 +512,7 @@ enum MCPTools {
              properties: [
                 "url": ["type": "string", "description": "http or https address, e.g. https://example.com/health. A bare host name means https."],
                 "timeout_seconds": ["type": "integer", "minimum": 1, "maximum": 60, "default": 15],
+                "include_body_bytes": ["type": "integer", "minimum": 0, "maximum": 8192, "default": 0, "description": "Return the first this-many bytes of the response body as \"body\" (text; e.g. an IP-echo page shows which address the site sees)."],
              ],
              required: ["url"],
              readOnly: true),
@@ -528,7 +532,9 @@ enum MCPTools {
     static func call(_ name: String, _ args: [String: Any]) throws -> [String: Any] {
         switch name {
         case "get_status":
-            return result(withSessions(statusDict(currentStatus())))
+            var d = withSessions(statusDict(currentStatus()))
+            if args["exit_ip"] as? Bool == true { d["exit_ip"] = NetTools.exitIPs(killSwitchBlocking: onMain { VPNManager.shared.killSwitchActive }) }
+            return result(d)
 
         case "list_connections":
             let (conns, states, up, failed) = onMain {
@@ -669,28 +675,43 @@ enum MCPTools {
                 }
                 apps = list
             }
+            var domains: [String]?
+            if let raw = args["bypass_domains"] {
+                guard let list = raw as? [String] else { throw RPCError(-32602, "'bypass_domains' must be a list of domain names") }
+                var clean: [String] = []
+                for d in list {
+                    guard let c = ConnectionStore.cleanDomain(d) else { throw RPCError(-32602, "'\(d)' is not a domain name such as example.com") }
+                    if !clean.contains(c) { clean.append(c) }
+                }
+                domains = clean
+            }
             let flags: [(String, ReferenceWritableKeyPath<ConnectionStore, Bool>)] = [
                 ("kill_switch", \.killSwitch), ("bypass_iranian_websites", \.bypassIran), ("failover", \.autoFailover),
                 ("apps_only", \.appsOnly), ("auto_reconnect", \.autoReconnect), ("watchdog", \.watchdog),
-                ("show_name_in_menu_bar", \.showNameInMenuBar),
+                ("show_name_in_menu_bar", \.showNameInMenuBar), ("direct_proxy", \.directProxy),
             ]
             var values: [(String, ReferenceWritableKeyPath<ConnectionStore, Bool>, Bool)] = []
             for (key, path) in flags where args[key] != nil {
                 guard let v = args[key] as? Bool else { throw RPCError(-32602, "'\(key)' must be true or false") }
                 values.append((key, path, v))
             }
-            guard !values.isEmpty || apps != nil else { throw RPCError(-32602, "give at least one setting to change (see get_settings)") }
+            guard !values.isEmpty || apps != nil || domains != nil else { throw RPCError(-32602, "give at least one setting to change (see get_settings)") }
             // Lowering protection from outside the app (an assistant, the command line) needs the user's yes,
             // asked by FiveT itself, so a prompt-injected assistant cannot switch it off on its own.
             // What lowers protection, read from the settings as they are at this moment (main thread).
             func lowering() -> [(key: String, text: String)] {
                 let st = ConnectionStore.shared
-                return values.compactMap { key, path, v in
+                var out: [(key: String, text: String)] = []
+                if let domains, !Set(domains).isSubset(of: Set(st.bypassDomains)) {
+                    out.append(("bypass_domains", "send \(Set(domains).subtracting(st.bypassDomains).sorted().joined(separator: ", ")) around the VPN"))
+                }
+                return out + values.compactMap { key, path, v in
                     guard st[keyPath: path] != v else { return nil }
                     switch (key, v) {
                     case ("kill_switch", false): return (key, "turn the Kill Switch off")
                     case ("apps_only", true): return (key, "put only the chosen apps on the VPN (the rest of the Mac stops using it)")
                     case ("bypass_iranian_websites", true): return (key, "send Iranian websites around the VPN")
+                    case ("direct_proxy", true): return (key, "open a local proxy on 127.0.0.1:1090 whose traffic skips the VPN")
                     default: return nil
                     }
                 }
@@ -712,6 +733,7 @@ enum MCPTools {
                     if key == "apps_only" { VPNManager.shared.appsModeChanged() }
                 }
                 if let apps, apps != st.vpnApps { st.vpnApps = apps; changed.append("vpn_apps") }
+                if let domains, domains != st.bypassDomains { st.bypassDomains = domains; changed.append("bypass_domains") }
                 return changed
             }
             guard let changed = outcome else {
@@ -780,6 +802,7 @@ enum MCPTools {
                 throw RPCError(-32602, "'url' must be an http or https address")
             }
             let r = NetTools.fetchDirect(url: url, timeout: min(max(intArg(args["timeout_seconds"]) ?? 15, 1), 60),
+                                         bodyBytes: min(max(intArg(args["include_body_bytes"]) ?? 0, 0), 8192),
                                          killSwitchBlocking: onMain { VPNManager.shared.killSwitchActive })
             return result(r, isError: r["error"] != nil)
 
@@ -832,7 +855,9 @@ enum MCPTools {
         let st = ConnectionStore.shared
         return ["kill_switch": st.killSwitch, "bypass_iranian_websites": st.bypassIran, "failover": st.autoFailover,
                 "apps_only": st.appsOnly, "vpn_apps": st.vpnApps, "auto_reconnect": st.autoReconnect,
-                "watchdog": st.watchdog, "show_name_in_menu_bar": st.showNameInMenuBar]
+                "watchdog": st.watchdog, "show_name_in_menu_bar": st.showNameInMenuBar,
+                "bypass_domains": st.bypassDomains, "direct_proxy": st.directProxy,
+                "direct_proxy_address": st.directProxy ? "socks5://127.0.0.1:\(DirectProxy.port)" : NSNull()]
     }
 
     /// The goal of a `smart_connect` call: a name or words, plus the sites the person named.
@@ -1200,6 +1225,19 @@ enum NetTools {
 
     // MARK: fetch_direct
 
+    /// The public address seen through the Mac's normal route (the VPN when one carries the traffic) and over the
+    /// physical card. Each is a string or an error text.
+    static func exitIPs(killSwitchBlocking: Bool) -> [String: Any] {
+        let url = "https://checkip.amazonaws.com"
+        func clean(_ s: String) -> String? { let t = s.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty || t.count > 45 || t.contains(" ") || t.contains("<") ? nil : t }
+        let via = Setup.run("/usr/bin/curl", ["-sS", "--max-time", "8", "--proto", "=https", url])
+        var d: [String: Any] = ["vpn": clean(via.output) ?? "unknown: " + via.output.prefix(80)]
+        if killSwitchBlocking { d["direct"] = "unknown: the kill switch is blocking the Mac's internet"; return d }
+        let direct = fetchDirect(url: URL(string: url)!, timeout: 8, bodyBytes: 64, killSwitchBlocking: false)
+        d["direct"] = (direct["body"] as? String).flatMap(clean) ?? "unknown: " + ((direct["error"] as? String) ?? "no answer")
+        return d
+    }
+
     /// The address fetch_direct loads: http(s) only, a bare host means https. nil for anything else.
     static func directURL(_ raw: String) -> URL? {
         let s = raw.contains("://") ? raw : "https://" + raw
@@ -1210,7 +1248,7 @@ enum NetTools {
 
     /// One HTTP request bound to the Wi-Fi/Ethernet card with curl --interface (seen 2026-12-10: it leaves with
     /// the ISP's address while a full-tunnel VPN owns the default route). Nothing on the Mac changes.
-    static func fetchDirect(url: URL, timeout: Int, killSwitchBlocking: Bool) -> [String: Any] {
+    static func fetchDirect(url: URL, timeout: Int, bodyBytes: Int = 0, killSwitchBlocking: Bool) -> [String: Any] {
         var d: [String: Any] = ["url": url.absoluteString]
         guard let card = NetworkIdentity.physicalInterface() else {
             d["error"] = "No Wi-Fi or Ethernet with a router: there is no direct path to use."
@@ -1221,10 +1259,12 @@ enum NetTools {
             d["error"] = "The kill switch is blocking the Mac's internet (a VPN dropped), so the direct path is closed too."
             return d
         }
+        let bodyFile = NSTemporaryDirectory() + "fivet-body-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: bodyFile) }
         let host = url.host ?? ""
         let port = url.port ?? (url.scheme?.lowercased() == "http" ? 80 : 443)
         var args = ["-sS", "--interface", card, "--proto", "=http,https", "--max-time", String(timeout),
-                    "--connect-timeout", String(min(timeout, 8)), "-o", "/dev/null", "-D", "-",
+                    "--connect-timeout", String(min(timeout, 8)), "-o", bodyBytes > 0 ? bodyFile : "/dev/null", "-D", "-",
                     "-w", "\n__FIVET__ %{http_code} %{remote_ip} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total}"]
         // shortcut: only the router is asked (it is on the LAN, so off the VPN); a router that does not
         // answer DNS falls back to the system resolver, which may go through the VPN. Upgrade: DoH over the card.
@@ -1251,6 +1291,10 @@ enum NetTools {
             }
             d["headers"] = headers
             if let loc = headers["location"] { d["redirect_to"] = loc }
+            if bodyBytes > 0, let h = FileHandle(forReadingAtPath: bodyFile) {
+                d["body"] = String(decoding: h.readData(ofLength: bodyBytes), as: UTF8.self)
+                try? h.close()
+            }
         } else {
             let msg = r.output.components(separatedBy: "\n").first { $0.hasPrefix("curl:") } ?? "no answer"
             d["error"] = "Direct request failed: \(msg)"
