@@ -857,12 +857,15 @@ enum V2RayConfig {
         rules.append(["ip": ["ext:geoip-lite.dat:private"], "outboundTag": "direct"])
         if !direct.isEmpty { rules.append(["ip": direct, "outboundTag": "direct"]) }
         var servers: [Any] = []
+        // Chosen domains go direct whatever the Iranian switch says; their names are resolved through the VPN.
+        let custom = ConnectionStore.shared.bypassDomains.map { "domain:" + $0 }
+        if !custom.isEmpty { rules.append(["domain": custom, "outboundTag": "direct"]) }
         if ConnectionStore.shared.bypassIran {
-            let doms = ["domain:ir"] + ConnectionStore.shared.bypassDomains.map { "domain:" + $0 }
-            rules.append(["domain": doms, "outboundTag": "direct"])
+            rules.append(["domain": ["domain:ir"], "outboundTag": "direct"])
             rules.append(["ip": ["ext:geoip-lite.dat:ir"], "outboundTag": "direct"])
             if let local = localDNS.first {
-                servers.append(["address": local, "domains": doms, "skipFallback": true])
+                // Only .ir names are asked of the local DNS; a custom domain is looked up through the VPN (a local resolver in Iran may filter it) and only its traffic goes direct.
+                servers.append(["address": local, "domains": ["domain:ir"], "skipFallback": true])
             }
         }
         servers += remoteDNS

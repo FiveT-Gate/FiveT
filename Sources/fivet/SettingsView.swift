@@ -1405,7 +1405,7 @@ struct GeneralTab: View {
                 Text("Iranian sites connect directly, without the VPN.")
                     .font(.subheadline).foregroundStyle(.secondary)
                 BypassDomainsField()
-                Text("These sites (and their subdomains) skip the VPN like Iranian ones, for V2Ray and Outline. Applies at the next connect.")
+                Text("These sites (and their subdomains) skip the VPN, for V2Ray and Outline. Their names are still looked up through the VPN. Applies at the next connect.")
                     .font(.subheadline).foregroundStyle(.secondary)
                 Toggle("Direct proxy for tools (127.0.0.1:1090)", isOn: $store.directProxy)
                 Text("A local SOCKS5 proxy that always goes around the VPN, for testing a whole page directly (Lighthouse: --proxy-server=socks5://127.0.0.1:1090). Off unless you need it.")
