@@ -364,7 +364,13 @@ final class Updater: NSObject, ObservableObject {
                          + (relaunch ? "relaunching" : "it starts next time"))
         guard relaunch else { return }
         // Quitting disconnects the tunnels: note which were up so the new version brings them back.
-        let up = DispatchQueue.main.sync { VPNManager.shared.sessions.filter { $0.phase == .connected }.compactMap(\.connectionID) }
+        // One VPN at a time: of the non-Forti tunnels only the newest comes back; Forti ones all do.
+        let up: [UUID] = DispatchQueue.main.sync {
+            let ids = VPNManager.shared.sessions.filter { $0.phase == .connected }.compactMap(\.connectionID)
+            let store = ConnectionStore.shared
+            let forti = ids.filter { store.connection(id: $0)?.kind == .fortinet }
+            return forti + ids.filter { store.connection(id: $0)?.kind != .fortinet }.suffix(1)
+        }
         if !up.isEmpty { UserDefaults.standard.set(up.map(\.uuidString), forKey: "resumeAfterUpdate") }
 
         // Relaunch once this process has gone (quitting disconnects the VPN cleanly first).

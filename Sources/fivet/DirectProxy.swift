@@ -78,8 +78,16 @@ final class DirectProxy {
 
     private static func send(_ fd: Int32, _ b: [UInt8]) { _ = b.withUnsafeBytes { write(fd, $0.baseAddress, b.count) } }
 
+    /// A write to a connection the peer already closed must fail, not kill FiveT with SIGPIPE
+    /// (Lighthouse closes connections mid-page; seen 2026-12-10: FiveT died silently with the proxy on).
+    private static func noSigPipe(_ fd: Int32) {
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    }
+
     private static func serve(_ c: Int32) {
         defer { close(c) }
+        noSigPipe(c)
         var tv = timeval(tv_sec: 15, tv_usec: 0)
         setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         // Greeting: VER NMETHODS METHODS...; only "no authentication" (0) is offered back.
@@ -149,6 +157,7 @@ final class DirectProxy {
             defer { freeaddrinfo(res) }
             let s = socket(ai.pointee.ai_family, SOCK_STREAM, 0)
             if s < 0 { continue }
+            noSigPipe(s)
             var i = idx
             let isV6 = ai.pointee.ai_family == AF_INET6
             setsockopt(s, isV6 ? IPPROTO_IPV6 : IPPROTO_IP, isV6 ? IPV6_BOUND_IF : IP_BOUND_IF, &i, socklen_t(MemoryLayout<UInt32>.size))
