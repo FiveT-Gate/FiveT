@@ -20,6 +20,7 @@ struct SSOEntryRow: View {
         if let entry = store.entry(id: id) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 16) {
+                    SSOIcon(name: entry.name, account: entry.account)
                     VStack(alignment: .leading, spacing: 1) {
                         InlineNameField(text: nameBinding, focus: nameFocus, id: id)
                         if !entry.account.isEmpty && entry.account != entry.name {
@@ -91,6 +92,61 @@ struct SSOEntryRow: View {
             alert.addButton(withTitle: "Done")
             if let w = NSApp.keyWindow { alert.beginSheetModal(for: w) } else { alert.runModal() }
         }
+    }
+}
+
+// MARK: - The icon
+
+/// The service's icon, found from its name or the issuer in its account (Resources/sso-<key>.png, same
+/// tile style as the VPN tab's logos). A service without a file gets a tile with its first letter.
+struct SSOIcon: View {
+    let name: String
+    let account: String
+    var size: CGFloat = 32
+
+    /// The keys are the file names of Resources/sso-*.png; the first one found in the name wins, then the account's issuer.
+    private static let known: [String] = {
+        let dir = Bundle.main.resourceURL
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir ?? URL(fileURLWithPath: "/"), includingPropertiesForKeys: nil)) ?? []
+        return files.map(\.lastPathComponent).filter { $0.hasPrefix("sso-") && $0.hasSuffix(".png") }
+            .map { String($0.dropFirst(4).dropLast(4)) }.sorted { $0.count > $1.count }
+    }()
+    private static var cache: [String: NSImage] = [:]
+
+    private static func key(_ text: String) -> String? {
+        let flat = text.lowercased().filter { $0.isLetter || $0.isNumber }
+        return known.first { flat.contains($0) }
+    }
+
+    private var image: NSImage? {
+        guard let k = Self.key(name) ?? Self.key(account) else { return nil }
+        if let hit = Self.cache[k] { return hit }
+        guard let url = Bundle.main.url(forResource: "sso-" + k, withExtension: "png"),
+              let img = NSImage(contentsOf: url) else { return nil }
+        Self.cache[k] = img
+        return img
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image).resizable().interpolation(.high)
+            } else {
+                let letter = name.trimmingCharacters(in: .whitespaces).first.map { String($0).uppercased() } ?? "?"
+                // A steady colour per name (hashValue changes every launch, so add up the characters).
+                let hue = Double(name.lowercased().unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) % 360 }) / 360
+                Text(letter)
+                    .font(.system(size: size * 0.45, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .frame(width: size, height: size)
+                    .background(LinearGradient(colors: [Color(hue: hue, saturation: 0.55, brightness: 0.85),
+                                                        Color(hue: hue, saturation: 0.7, brightness: 0.65)],
+                                               startPoint: .top, endPoint: .bottom),
+                                in: RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 

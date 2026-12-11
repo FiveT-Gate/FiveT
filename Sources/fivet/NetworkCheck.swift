@@ -31,6 +31,30 @@ enum NetworkCheck {
         check(VPNManager.tooUnstable(restarts: [at(15), at(5), now], now: now, lastFailover: nil), "3 restarts in 20 min: switch")
         check(!VPNManager.tooUnstable(restarts: [at(30), at(25), now], now: now, lastFailover: nil), "old restarts expire")
         check(!VPNManager.tooUnstable(restarts: [at(15), at(5), now], now: now, lastFailover: at(2)), "cooldown after a switch")
+        check(VPNManager.tooUnstable(restarts: [at(15), at(5), now], now: now, lastFailover: at(6)), "cooldown over after 5 min")
+        check(VPNManager.tooUnstable(restarts: [at(19.9), at(5), now], now: now, lastFailover: nil), "a restart just inside 20 min counts")
+        check(!VPNManager.tooUnstable(restarts: [at(20.1), at(5), now], now: now, lastFailover: nil), "a restart just outside 20 min does not")
+        check(VPNManager.tooUnstable(restarts: [at(15), at(10), at(5), now], now: now, lastFailover: nil), "4 restarts: still switch")
+        check(!VPNManager.tooUnstable(restarts: [], now: now, lastFailover: nil), "no restarts: stay")
+        // The ring a failover goes round: VPNs only (not Forti), minus those switched off, plus the failing one.
+        func conn(_ name: String, _ kind: String) -> Connection {
+            try! JSONDecoder().decode(Connection.self, from: Data(#"{"name":"\#(name)","kind":"\#(kind)"}"#.utf8))
+        }
+        let a = conn("A", "v2ray"), b = conn("B", "v2ray"), c = conn("C", "openvpn"), f = conn("F", "fortinet")
+        let all = [a, b, c, f]
+        func ring(_ off: Set<UUID>, _ from: Connection) -> [String] {
+            VPNManager.failoverRing(all, off: off, from: from.id).map(\.name)
+        }
+        check(ring([], a) == ["A", "B", "C"], "ring: three VPNs, Forti left out")
+        check(ring([b.id], a) == ["A", "C"], "ring: a VPN switched off in Smart Connect is skipped")
+        check(ring([a.id, b.id], a) == ["A", "C"], "ring: the failing VPN stays even when switched off")
+        check(ring([b.id, c.id], a) == ["A"], "ring: nothing else to switch to")
+        // Which VPN is next: best score first, ties by list order, the failing one last.
+        let order = SmartConnect.failoverOrder(ring: [a.id, b.id, c.id], from: a.id, scores: [b.id: 20, c.id: 80])
+        check(order == [c.id, b.id], "order: best score first")
+        check(SmartConnect.failoverOrder(ring: [a.id, b.id, c.id], from: b.id, scores: [:]) == [c.id, a.id], "order: no scores, list order after the failing one")
+        check(SmartConnect.failoverOrder(ring: [a.id], from: a.id, scores: [:]).isEmpty, "order: alone, nowhere to go")
+        check(SmartConnect.failoverOrder(ring: [a.id, b.id], from: c.id, scores: [:]).isEmpty, "order: failing VPN not in the ring")
         // netstat's half-internet routes, which "company networks only" looks for.
         norm("0/1", "0.0.0.0/1")
         norm("128.0/1", "128.0.0.0/1")
