@@ -25,6 +25,12 @@ enum NetworkCheck {
         norm("1.2.3.4.5", nil)
         norm("", nil)                           // used to crash: the empty string has no network part
         norm("/24", nil)
+        // A VPN that keeps going silent hands over to the next one; a recent switch holds it back.
+        let now = Date(), at = { (m: Double) in now.addingTimeInterval(-m * 60) }
+        check(!VPNManager.tooUnstable(restarts: [at(5), now], now: now, lastFailover: nil), "2 restarts: stay")
+        check(VPNManager.tooUnstable(restarts: [at(15), at(5), now], now: now, lastFailover: nil), "3 restarts in 20 min: switch")
+        check(!VPNManager.tooUnstable(restarts: [at(30), at(25), now], now: now, lastFailover: nil), "old restarts expire")
+        check(!VPNManager.tooUnstable(restarts: [at(15), at(5), now], now: now, lastFailover: at(2)), "cooldown after a switch")
         // netstat's half-internet routes, which "company networks only" looks for.
         norm("0/1", "0.0.0.0/1")
         norm("128.0/1", "128.0.0.0/1")

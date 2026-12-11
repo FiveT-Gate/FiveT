@@ -1272,7 +1272,7 @@ final class VPNManager: ObservableObject {
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         let session = URLSession(configuration: cfg)
         defer { session.invalidateAndCancel() }
-        for address in ["http://cp.cloudflare.com/generate_204", "http://www.gstatic.com/generate_204"] {
+        for address in ["http://cp.cloudflare.com/generate_204", "http://www.gstatic.com/generate_204", "http://captive.apple.com/hotspot-detect.html"] {
             guard let url = URL(string: address) else { continue }
             var req = URLRequest(url: url)
             req.httpMethod = "HEAD"
@@ -1815,6 +1815,21 @@ final class VPNManager: ObservableObject {
     /// This many failed reconnects, then the next VPN takes over (Settings → VPN → Smart Connect).
     private static let failoverAfter = 3
 
+    /// A VPN that reconnects fine but goes silent again and again never "fails" a reconnect. This many
+    /// watchdog restarts of one VPN within `unstableWindow`, and the next VPN takes over too.
+    static let unstableRestarts = 3
+    static let unstableWindow: TimeInterval = 20 * 60
+    /// No second switch this soon after one, so two weak VPNs do not hand over to each other all day.
+    static let failoverCooldown: TimeInterval = 5 * 60
+    private var watchdogRestarts: [UUID: [Date]] = [:]
+    private var lastFailover: Date?
+
+    /// `restarts` includes the one that just happened. Pure, so a check can run it.
+    nonisolated static func tooUnstable(restarts: [Date], now: Date, lastFailover: Date?) -> Bool {
+        if let last = lastFailover, now.timeIntervalSince(last) < failoverCooldown { return false }
+        return restarts.filter { now.timeIntervalSince($0) < unstableWindow }.count >= unstableRestarts
+    }
+
     /// Hands over to the next VPN in the list after `s`, going round to the first at the end, when
     /// the setting is on and `s` is a VPN. A VPN switched off in Smart Connect is skipped.
     /// False: nothing else to switch to, `s` keeps retrying.
@@ -1832,6 +1847,8 @@ final class VPNManager: ObservableObject {
         let nextID = SmartConnect.failoverNext(ring: all.map(\.id), from: s.connection.id) ?? all[(i + 1) % all.count].id
         let next = all.first { $0.id == nextID } ?? all[(i + 1) % all.count]
         Log.shared.write("[\(s.name)] still down after \(Self.failoverAfter) tries; failing over to \(next.name)", level: .error)
+        lastFailover = Date()
+        watchdogRestarts[s.connection.id] = nil
         connect(next)
         session(for: next.id)?.failedOver = true
         return true
@@ -2161,6 +2178,14 @@ final class VPNManager: ObservableObject {
                     s.status.health = "not answering for \(silent)s"
                     Log.shared.write("[\(s.name)] watchdog: \(server) did not answer (\(s.probeFailures)/\(Self.watchdogFailures))", level: .error)
                     if s.probeFailures >= Self.watchdogFailures {
+                        let now = Date()
+                        let id = s.connection.id
+                        let recent = (self.watchdogRestarts[id] ?? []).filter { now.timeIntervalSince($0) < Self.unstableWindow } + [now]
+                        self.watchdogRestarts[id] = recent
+                        if Self.tooUnstable(restarts: recent, now: now, lastFailover: self.lastFailover) {
+                            Log.shared.write("[\(s.name)] went silent \(recent.count) times in \(Int(Self.unstableWindow / 60)) min", level: .error)
+                            if self.failOver(from: s) { return }
+                        }
                         self.restart(s, reason: "tunnel stopped answering (\(server) silent for \(silent)s)")
                     }
                 }
