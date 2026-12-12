@@ -145,6 +145,7 @@ private final class TunnelSession {
     var pendingNetwork = NetworkInfo()      // filled from openfortivpn lines while connecting
     var installedResolverDomains: [String] = []
     var serverIPs: [String] = []      // OpenVPN, V2Ray: the server's addresses, looked up before the tunnel (kill switch)
+    var resolved: [String: [String]] = [:]   // an OpenVPN profile's server names and the addresses FiveT found for them
     var localDNS: [String] = []       // …and the Mac's own DNS servers from before the tunnel took over
     /// Kill switch: what `ks-on` gets if this program ends by itself; nil when a stop is wanted or the
     /// switch does not apply. Behind a lock: the termination handler reads it off the main thread.
@@ -622,7 +623,9 @@ final class VPNManager: ObservableObject {
             // The Mac's own DNS servers, read while no tunnel of this session answers for them: the
             // kill switch leaves them reachable, so a blocked Mac can still look up its VPN server.
             let tunnelDNS = s.pendingNetwork.dnsServers
-            let dns = Self.systemDNSServers().filter { Self.isIPAddress($0) && !$0.hasPrefix("198.18.") && !tunnelDNS.contains($0) }
+            // The network's own servers too: the Mac's main resolver may be another VPN's (NetBird's),
+            // which cannot answer through the block, and the lookup then asks these too (see lookUp).
+            let dns = (Self.systemDNSServers() + Self.networkDNSServers()).filter { Self.isIPAddress($0) && !$0.hasPrefix("198.18.") && !tunnelDNS.contains($0) }
             if !dns.isEmpty { s.localDNS = dns }
         }
         s.pendingNetwork = NetworkInfo()
@@ -757,6 +760,7 @@ final class VPNManager: ObservableObject {
         resolve(hosts.filter { !Self.isIPAddress($0) }, for: s) { [weak self, weak s] found in
             guard let self, let s else { return }
             s.serverIPs = hosts.filter(Self.isIPAddress) + found.values.flatMap { $0 }
+            s.resolved = found
             if self.killSwitchActive { self.blockInternet(for: s) }
             self.start(c, in: s)
         }
@@ -794,7 +798,12 @@ final class VPNManager: ObservableObject {
         let config: String
         if c.isOpenVPN {
             command = "ovpn-run"
-            config = OpenVPNProfile.forLaunch(c, code: s.currentCode)
+            // Blocked by the kill switch: only the addresses FiveT found are let through, and the Mac's
+            // resolver may not answer at all (another VPN's, cut off). OpenVPN gets those addresses
+            // instead of the names it would look up again itself.
+            var launched = c
+            if killSwitchActive { launched.ovpnProfile = OpenVPNProfile.pinned(c.ovpnProfile, to: s.resolved) }
+            config = OpenVPNProfile.forLaunch(launched, code: s.currentCode)
             // The helper truncates stdin at this many bytes; checked on the text actually going to it
             // (certificates inlined, the login appended), not the raw imported file, which can be
             // smaller. A silent mid-block cut gets a confusing "unclosed" error from the helper and
@@ -1133,8 +1142,9 @@ final class VPNManager: ObservableObject {
         guard !names.isEmpty else { then([:]); return }
         s.resolving = true
         s.status.detail = "Looking up the server…"
+        let blocked = killSwitchActive
         DispatchQueue.global(qos: .userInitiated).async { [weak self, weak s] in
-            let found = Self.lookUp(names)
+            let found = Self.lookUp(names, askNetwork: blocked)
             DispatchQueue.main.async {
                 guard let self, let s else { return }
                 s.resolving = false
@@ -1222,13 +1232,14 @@ final class VPNManager: ObservableObject {
         }
     }
 
-    /// Up once a web request gets through the server (three tries, about 20 s); otherwise the run
+    /// Up once a web request gets through the server (three tries, 2 s apart); otherwise the run
     /// ends as a failure, which processEnded reports (or retries, for a reconnect).
     private func checkV2Ray(_ s: TunnelSession, attempt: Int) {
         let run = s.process
         let pid = run?.processIdentifier
         // A moment for the routes and the DNS setting to take effect.
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + (attempt == 1 ? 0.7 : 0)) { [weak self, weak s] in
+        // A later try waits 2 s: a check that fails at once (no route yet) would use up all three in a second.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + (attempt == 1 ? 0.7 : 2)) { [weak self, weak s] in
             let ok = Self.v2rayCarriesTraffic(timeout: 6, socksPort: s?.appProxyPort, ownerPID: pid)
             DispatchQueue.main.async {
                 guard let self, let s, s.process != nil, s.process === run, s.status.phase == .connecting, !s.stopRequested else { return }
@@ -1310,6 +1321,32 @@ final class VPNManager: ObservableObject {
         }
     }
 
+    /// The DNS servers the Wi-Fi or Ethernet network itself gave (`scutil --dns`: the resolvers scoped
+    /// to an "en" interface; another VPN's interface, whatever its name, is not the network). The
+    /// Mac's main resolver may belong to a VPN instead.
+    static func networkDNSServers() -> [String] { networkDNS(scutil: Setup.run("/usr/sbin/scutil", ["--dns"]).output) }
+
+    static func networkDNS(scutil text: String) -> [String] {
+        var servers: [String] = [], block: [String] = []
+        func close() {
+            if block.contains(where: { l in l.hasPrefix("if_index") && l.range(of: "\\(en[0-9]+\\)$", options: .regularExpression) != nil }) {
+                for l in block where l.hasPrefix("nameserver[") {
+                    let ip = l.split(separator: ":", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+                    // A link-local server ("fe80::1%en0") is left out: the kill switch lets that range through
+                    // anyway, and its helper refuses an address with a "%".
+                    if isIPAddress(ip), !ip.contains("%"), !servers.contains(ip) { servers.append(ip) }
+                }
+            }
+            block = []
+        }
+        for raw in text.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("resolver #") { close() } else { block.append(line) }
+        }
+        close()
+        return servers
+    }
+
     static func isIPv4(_ s: String) -> Bool {
         var a = in_addr()
         return inet_pton(AF_INET, s, &a) == 1
@@ -1323,15 +1360,35 @@ final class VPNManager: ObservableObject {
     /// The addresses the Mac's own DNS gives each name now, IPv4 first; a name it cannot answer is
     /// missing or empty. getaddrinfo can wait many seconds on a dead network, so every name gets its
     /// own thread and the wait is capped: call this off the main thread.
-    static func lookUp(_ names: [String]) -> [String: [String]] {
+    /// `askNetwork` (the kill switch is blocking): the DNS servers of the Wi-Fi or Ethernet network are
+    /// asked directly at the same time, and their answer counts when the Mac's resolver has none. That
+    /// resolver may be another VPN's (NetBird's), which the block cuts off from its own servers.
+    static func lookUp(_ names: [String], askNetwork: Bool = false) -> [String: [String]] {
         var found: [String: [String]] = [:]
         let lock = NSLock()
         let group = DispatchGroup()
+        let servers = askNetwork ? networkDNSServers() : []
         for name in names {
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 let ips = addresses(of: name)
-                lock.lock(); found[name] = ips; lock.unlock()
+                lock.lock(); if !ips.isEmpty || found[name] == nil { found[name] = ips }; lock.unlock()
+                group.leave()
+            }
+            // Only a plain host name goes to dig: a name from a subscription could start like an option.
+            guard !servers.isEmpty, name.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]*$", options: .regularExpression) != nil else { continue }
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                for server in servers {
+                    let ips = NetTools.query(host: name, server: server).addresses
+                    if ips.isEmpty { continue }
+                    lock.lock()
+                    let needed = found[name]?.isEmpty ?? true
+                    if needed { found[name] = ips }
+                    lock.unlock()
+                    if needed { Log.shared.write("\(name) looked up with the network's DNS server \(server) (the kill switch is blocking)") }
+                    break
+                }
                 group.leave()
             }
         }

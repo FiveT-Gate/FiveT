@@ -345,6 +345,31 @@ enum OpenVPNProfile {
         return proxies.isEmpty ? remotes(text).map(\.host) : proxies
     }
 
+    /// The profile with each server (or proxy) name in `found` replaced by its addresses: a "remote"
+    /// line per address (one inside <connection>, where OpenVPN reads only the last), a proxy's first
+    /// one. Only the name changes in its line; inline blocks (certificates, keys) are left alone.
+    static func pinned(_ text: String, to found: [String: [String]]) -> String {
+        guard found.values.contains(where: { !$0.isEmpty }) else { return text }
+        var lines: [String] = []
+        var inBlock: String?
+        var inConnection = false
+        for line in text.components(separatedBy: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if let b = inBlock { if t.hasPrefix("</\(b)>") { inBlock = nil }; lines.append(line); continue }
+            if t == "<connection>" || t == "</connection>" { inConnection = t == "<connection>" }
+            else if t.range(of: "^<[A-Za-z0-9-]+>$", options: .regularExpression) != nil { inBlock = String(t.dropFirst().dropLast()) }
+            let w = tokens(t)
+            let key = w.first.map { $0.hasPrefix("--") ? String($0.dropFirst(2)) : $0 } ?? ""
+            // It puts a random word before the server's name: before an address that is no name at all.
+            if key == "remote-random-hostname" { continue }
+            guard inBlock == nil, ["remote", "http-proxy", "socks-proxy"].contains(key), w.count > 1,
+                  let ips = found[w[1]], !ips.isEmpty,
+                  let at = line.range(of: w[1], range: (line.range(of: key)?.upperBound ?? line.startIndex)..<line.endIndex) else { lines.append(line); continue }
+            for ip in key == "remote" && !inConnection ? ips : [ips[0]] { lines.append(line.replacingCharacters(in: at, with: ip)) }
+        }
+        return lines.joined(separator: "\n")
+    }
+
     // MARK: Launch
 
     /// The profile as FiveT hands it to the helper: the login inline (username, then the password,

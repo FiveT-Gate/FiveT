@@ -129,6 +129,40 @@ enum NetworkCheck {
             let got = NetTools.directURL(raw)?.absoluteString
             check(got == want, "directURL(\"\(raw)\") = \(got ?? "nil"), expected \(want ?? "nil")")
         }
+        // The kill switch and the server lookup use the network's own DNS servers, never a tunnel's (NetBird, FiveT).
+        let dns = """
+        resolver #1
+          nameserver[0] : 100.92.255.254
+          if_index : 30 (utun7)
+        resolver #2
+          domain   : local
+        DNS configuration (for scoped queries)
+        resolver #1
+          nameserver[0] : 2a01:db8::5a
+          nameserver[1] : 10.215.241.54
+          if_index : 14 (en0)
+          flags    : Scoped, Request A records
+        resolver #2
+          nameserver[0] : 198.18.0.1
+          if_index : 25 (utun100)
+        resolver #3
+          nameserver[0] : fe80::1%en5
+          nameserver[1] : 10.215.241.54
+          if_index : 9 (en5)
+        resolver #4
+          nameserver[0] : 10.9.9.9
+          if_index : 31 (gpd0)
+        """
+        check(VPNManager.networkDNS(scutil: dns) == ["2a01:db8::5a", "10.215.241.54"], "network DNS: en0's servers, no tunnel's, no duplicates")
+        check(VPNManager.networkDNS(scutil: "resolver #1\n  nameserver[0] : 1.1.1.1\n").isEmpty, "network DNS: the unscoped resolver is not the network's")
+        // Blocked by the kill switch, OpenVPN is given the addresses FiveT found, not names to look up.
+        let profile = "client\nremote vpn.example.com 1194 udp\n--remote 10.0.0.9 443\n<connection>\nremote other.example.com\n</connection>\n<connection>\n  remote \"vpn.example.com\" 443 tcp # two\n</connection>\nremote-random-hostname\nhttp-proxy proxy.example.com 8080\n<ca>\nremote vpn.example.com 1\n</ca>\nverb 3"
+        let pinned = OpenVPNProfile.pinned(profile, to: ["vpn.example.com": ["192.0.2.1", "192.0.2.2"], "proxy.example.com": ["192.0.2.9", "192.0.2.10"], "other.example.com": []])
+        check(pinned == "client\nremote 192.0.2.1 1194 udp\nremote 192.0.2.2 1194 udp\n--remote 10.0.0.9 443\n<connection>\nremote other.example.com\n</connection>\n<connection>\n  remote \"192.0.2.1\" 443 tcp # two\n</connection>\nhttp-proxy 192.0.2.9 8080\n<ca>\nremote vpn.example.com 1\n</ca>\nverb 3",
+              "openvpn pinned: names become addresses, blocks and unknown names stay")
+        check(OpenVPNProfile.problems(pinned).isEmpty, "openvpn pinned: the helper's rules still accept the profile")
+        check(OpenVPNProfile.pinned(profile, to: [:]) == profile, "openvpn pinned: nothing found changes nothing")
+        check(OpenVPNProfile.serverHosts(pinned) == ["192.0.2.9"], "openvpn pinned: the pinned profile still names its proxy")
         print(failed == 0 ? "network: all checks passed" : "network: \(failed) check(s) FAILED")
         return failed == 0 ? 0 : 1
     }
