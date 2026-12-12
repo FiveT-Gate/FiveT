@@ -1103,6 +1103,8 @@ final class VPNManager: ObservableObject {
         resolve(names, for: s) { [weak self, weak s] found in
             guard let self, let s else { return }
             if let missing = names.first(where: { found[$0]?.isEmpty ?? true }) {
+                // The network went away meanwhile: wait for it, as a reconnect does, instead of failing.
+                if !self.networkUp { self.waitForNetwork(s); return }
                 if s.reconnectAttempt > 0 {
                     // An automatic reconnect (the Wi-Fi changed, the Mac woke): the new network's DNS may
                     // not answer yet. Keep trying like for a run that failed to start; giving up here
@@ -2659,10 +2661,21 @@ final class VPNManager: ObservableObject {
 
     private func removeSplitDNS(_ s: TunnelSession) {
         SmartDNS.shared.set(s.connection.id.uuidString, nil)
-        let ds = s.installedResolverDomains
+        let mine = s.installedResolverDomains
         s.installedResolverDomains = []
         if s.status.splitDNS != nil { s.status.splitDNS = nil }
-        guard !ds.isEmpty else { return }
+        guard !mine.isEmpty else { return }
+        // A domain another tunnel still has (two Fortis that both push it) stays, pointed back at that tunnel's DNS:
+        // the file holds whichever tunnel wrote it last.
+        var ds: [String] = [], handBack: [(String, [String])] = []
+        for d in mine {
+            if let o = live.first(where: { $0 !== s && $0.installedResolverDomains.contains(d) }),
+               let servers = o.status.network?.dnsServers, !servers.isEmpty {
+                handBack.append((d, servers))
+            } else {
+                ds.append(d)
+            }
+        }
         let tag = s.name
         pendingRemovals.formUnion(ds)
         dnsQueue.async { [weak self] in
@@ -2670,7 +2683,12 @@ final class VPNManager: ObservableObject {
                 let r = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath, "remove", d])
                 if r.status != 0 { Log.shared.write("[\(tag)] split dns: could not remove \(d): \(r.output.trimmed)", level: .error) }
             }
-            Log.shared.write("[\(tag)] split dns removed for [\(ds.joined(separator: ", "))]")
+            for (d, servers) in handBack {
+                let r = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath, "add", d] + servers)
+                if r.status != 0 { Log.shared.write("[\(tag)] split dns: could not hand \(d) back: \(r.output.trimmed)", level: .error) }
+            }
+            if !ds.isEmpty { Log.shared.write("[\(tag)] split dns removed for [\(ds.joined(separator: ", "))]") }
+            if !handBack.isEmpty { Log.shared.write("[\(tag)] split dns kept for [\(handBack.map(\.0).joined(separator: ", "))]: another tunnel uses them") }
             DispatchQueue.main.async { self?.pendingRemovals.subtract(ds) }
         }
     }

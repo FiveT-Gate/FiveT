@@ -15,7 +15,18 @@ final class SmartDNS {
     /// Not 53: that needs root on macOS (and another program may hold it). pppd's entry carries the port.
     static let port: UInt16 = 5354
 
-    struct Company { let name: String; let servers: [String]; let routes: [String] }
+    struct Company {
+        let name: String; let servers: [String]; let routes: [String]
+        /// Addresses inside the routes that the company's DNS gives public sites (a company proxy), from `canaries`.
+        var proxies: Set<String> = []
+    }
+
+    /// Public sites a company DNS is known to send to its own proxy: what it answers for these, inside its
+    /// routes, is a proxy, not a company server. Asked once per connect.
+    static let canaries = ["www.figma.com", "web.telegram.org", "api.mobbin.com", "chatgpt.com", "claude.ai",
+                           "www.datadoghq.com", "developer.apple.com", "www.docker.com"]
+    /// The page Iran's filter answers blocked names with (10.10.34.34-36): never a company server.
+    static let filterPage = ["10.10.34.0/24"]
 
     /// Domains that always get the normal DNS's answer (and their subdomains).
     /// shortcut: a fixed list of the services company DNS servers are known to proxy; make it updatable if more appear.
@@ -42,6 +53,26 @@ final class SmartDNS {
         lock.lock(); let had = companies[id] != nil; companies[id] = c; decisions.removeAll(); let none = companies.isEmpty; lock.unlock()
         if had && none { summarize() }   // the last smart Forti went down: what it did, before the counts mix with the next
         start()
+        if let c { DispatchQueue.global(qos: .utility).async { [weak self] in self?.learnProxies(id, c) } }
+    }
+
+    /// Asks the company's DNS for the `canaries`: any answer inside its routes is a company proxy.
+    private func learnProxies(_ id: String, _ c: Company) {
+        var found = Set<String>()
+        let l = NSLock()
+        DispatchQueue.concurrentPerform(iterations: Self.canaries.count) { i in
+            guard let r = Self.first(c.servers, Self.aQuery(Self.canaries[i]), timeout: 1) else { return }
+            let inside = Self.aRecords(r).filter { VPNManager.ipv4($0, isCoveredBy: c.routes) }
+            l.lock(); found.formUnion(inside); l.unlock()
+        }
+        guard !found.isEmpty else { return }
+        lock.lock()
+        let current = companies[id]?.servers == c.servers
+        if current { companies[id]?.proxies = found; decisions.removeAll() }
+        lock.unlock()
+        if current {
+            Log.shared.write("[\(c.name)] smart dns: the company DNS sends public sites to \(found.sorted().joined(separator: ", ")) (a company proxy); those answers are used only while no other VPN is up")
+        }
     }
 
     /// One log line with what the forwarder did since the last one, then the counts start over.
@@ -51,7 +82,9 @@ final class SmartDNS {
         stats = (0, 0, 0, 0); companyNames = []; failedNames = []
         lock.unlock()
         guard st.total > 0 else { return }
-        Log.shared.write("smart dns: \(st.total) names, \(st.company) from a company DNS, \(st.normal) from the normal DNS, \(st.none) unanswered"
+        lock.lock(); let company = Set(companies.values.flatMap(\.servers)); lock.unlock()
+        let normal = Self.normalServers(excluding: company)
+        Log.shared.write("smart dns: \(st.total) names, \(st.company) from a company DNS, \(st.normal) from the normal DNS (\(normal.isEmpty ? "none" : normal.joined(separator: ", "))), \(st.none) unanswered"
                          + (comp.isEmpty ? "" : "; company names: " + comp.prefix(40).joined(separator: " "))
                          + (failed.isEmpty ? "" : "; unanswered: " + failed.prefix(40).joined(separator: " ")))
     }
@@ -103,7 +136,7 @@ final class SmartDNS {
         let query = Data(buf[0..<n])
         let s = fd
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self, let reply = self.answer(query) else { return }
+            guard let self, let reply = self.answer(query) ?? Self.serverFailure(query) else { return }
             var to = from
             _ = reply.withUnsafeBytes { r in
                 withUnsafeMutablePointer(to: &to) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(s, r.baseAddress, reply.count, 0, $0, len) } }
@@ -135,17 +168,30 @@ final class SmartDNS {
     /// The company whose DNS answers `name` with an address inside its own routes, or nil. Cached a minute.
     private func decide(_ name: String, _ comps: [Company]) -> Company? {
         guard !comps.isEmpty, !Self.isInternational(name) else { return nil }
+        // With another VPN carrying the Mac's traffic, a public site goes through it, not the company's proxy.
+        let vpnUp = Self.vpnIsPrimary()
+        let key = vpnUp ? name + "|vpn" : name
         lock.lock()
-        if let d = decisions[name], d.until > Date() { lock.unlock(); return comps.first { $0.name == d.company } }
+        if let d = decisions[key], d.until > Date() { lock.unlock(); return comps.first { $0.name == d.company } }
         lock.unlock()
         var found: Company?
         let probe = Self.aQuery(name)
         for c in comps {
             guard let r = Self.first(c.servers, probe, timeout: 0.8) else { continue }
-            if Self.aRecords(r).contains(where: { VPNManager.ipv4($0, isCoveredBy: c.routes) }) { found = c; break }
+            let own = Self.aRecords(r).filter {
+                VPNManager.ipv4($0, isCoveredBy: c.routes) && !VPNManager.ipv4($0, isCoveredBy: Self.filterPage)
+                    && !(vpnUp && c.proxies.contains($0))
+            }
+            if !own.isEmpty { found = c; break }
         }
-        lock.lock(); decisions[name] = (found?.name, Date().addingTimeInterval(60)); lock.unlock()
+        lock.lock(); decisions[key] = (found?.name, Date().addingTimeInterval(60)); lock.unlock()
         return found
+    }
+
+    /// True when a VPN's tunnel (utun) is the Mac's primary network: FiveT's V2Ray, Outline or OpenVPN, or another app's VPN.
+    static func vpnIsPrimary() -> Bool {
+        let g = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString) as? [String: Any]
+        return (g?["PrimaryInterface"] as? String)?.hasPrefix("utun") == true
     }
 
     static func isInternational(_ name: String) -> Bool {
@@ -161,7 +207,11 @@ final class SmartDNS {
         guard let g = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString) as? [String: Any],
               let svc = g["PrimaryService"] as? String else { return [] }
         let found = dns("State:/Network/Service/\(svc)/DNS") + dns("Setup:/Network/Service/\(svc)/DNS")
-        return found.filter { $0 != "127.0.0.1" && !company.contains($0) && $0.contains(".") }
+        let usable = found.filter { $0 != "127.0.0.1" && $0.contains(".") }
+        let rest = usable.filter { !company.contains($0) }
+        // On the company's own network (or a VPN into it) the Mac's DNS is the company's: then it is the normal
+        // DNS too. Leaving it out left no DNS at all, and nearly every name went unanswered (a user's office, 2026-12-12).
+        return rest.isEmpty ? usable : rest
     }
 
     // MARK: Wire format (only what deciding needs)
@@ -209,6 +259,25 @@ final class SmartDNS {
             i += 1 + len
         }
         return nil
+    }
+
+    /// A "server failure" reply to `query` (its first question only): the asking app gives up at once instead of
+    /// waiting out its own timeout for an answer that is not coming.
+    static func serverFailure(_ query: Data) -> Data? {
+        var b = [UInt8](query)
+        guard b.count > 12, b[4] == 0, b[5] >= 1 else { return nil }
+        var i = 12
+        while i < b.count, b[i] != 0 {
+            guard b[i] < 64 else { return nil }
+            i += 1 + Int(b[i])
+        }
+        guard i + 5 <= b.count else { return nil }
+        b = Array(b[0..<(i + 5)])
+        b[2] = 0x80 | (b[2] & 0x79)   // a response; opcode and "recursion desired" as asked
+        b[3] = 0x80 | 2               // recursion available, SERVFAIL
+        b[5] = 1
+        for k in 6..<12 { b[k] = 0 }
+        return Data(b)
     }
 
     /// A query for `name`'s IPv4 addresses.

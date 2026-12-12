@@ -350,8 +350,11 @@ enum OpenVPNProfile {
     /// The profile as FiveT hands it to the helper: the login inline (username, then the password,
     /// with the one-time code appended or as OpenVPN's static-challenge answer), never on disk.
     static func forLaunch(_ c: Connection, code: String?) -> String {
+        // FiveT learns the pushed DNS servers from OpenVPN's PUSH_REPLY line: a profile's "mute" can hide it
+        // (the Mac then kept its own DNS on a full tunnel). The last "mute" counts.
+        let unmute = "mute 0\n"
         var text = c.ovpnProfile
-        guard needsLogin(text) else { return text }
+        guard needsLogin(text) else { return text + (text.hasSuffix("\n") ? "" : "\n") + unmute }
         // The bare auth-user-pass line would make OpenVPN ask on the console: the inline block replaces it.
         var lines: [String] = []
         var inBlock: String?
@@ -376,7 +379,7 @@ enum OpenVPNProfile {
         }
         text = lines.joined(separator: "\n")
         if !text.hasSuffix("\n") { text += "\n" }
-        return text + "<auth-user-pass>\n\(c.username.trimmed)\n\(password)\n</auth-user-pass>\n"
+        return text + unmute + "<auth-user-pass>\n\(c.username.trimmed)\n\(password)\n</auth-user-pass>\n"
     }
 
     // MARK: Parsing

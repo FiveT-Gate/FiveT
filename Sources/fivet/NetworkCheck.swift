@@ -70,6 +70,16 @@ enum NetworkCheck {
         check(SmartDNS.aRecords(Data(reply)) == ["192.168.110.35"], "smart dns A records = \(SmartDNS.aRecords(Data(reply)))")
         reply[3] = 0x83                                                            // NXDOMAIN
         check(SmartDNS.aRecords(Data(reply)).isEmpty, "smart dns ignores an NXDOMAIN reply")
+        // No answer: SERVFAIL with the question only (same id, response bit, recursion bits), so apps fail fast.
+        var withOPT = [UInt8](q); withOPT[11] = 1; withOPT += [0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]   // an EDNS OPT record
+        let fail = SmartDNS.serverFailure(Data(withOPT)).map { [UInt8]($0) } ?? []
+        check(fail.count == q.count && fail[0] == q[0] && fail[1] == q[1] && fail[2] == 0x81 && fail[3] == 0x82
+              && fail[5] == 1 && fail[6..<12].allSatisfy { $0 == 0 } && Array(fail[12...]) == Array([UInt8](q)[12...]),
+              "smart dns SERVFAIL reply = \(fail)")
+        check(SmartDNS.serverFailure(Data([1, 2, 3])) == nil, "smart dns SERVFAIL ignores a short packet")
+        // OpenVPN: a profile's "mute" can hide the PUSH_REPLY line FiveT reads the DNS servers from; the last "mute" wins.
+        var ovpn = Connection(); ovpn.ovpnProfile = "client\nmute 3"
+        check(OpenVPNProfile.forLaunch(ovpn, code: nil).hasSuffix("mute 3\nmute 0\n"), "openvpn launch profile ends with mute 0")
         check(SmartDNS.isInternational("chat.openai.com") && SmartDNS.isInternational("claude.ai") && !SmartDNS.isInternational("notclaude.ai")
               && !SmartDNS.isInternational("jira.corp.example"), "smart dns international list matches whole domains only")
         // Membership: network, host, everything, nothing, and a bad entry that must not hide a good one.
