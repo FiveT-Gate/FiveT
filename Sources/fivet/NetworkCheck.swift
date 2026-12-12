@@ -77,6 +77,37 @@ enum NetworkCheck {
               && fail[5] == 1 && fail[6..<12].allSatisfy { $0 == 0 } && Array(fail[12...]) == Array([UInt8](q)[12...]),
               "smart dns SERVFAIL reply = \(fail)")
         check(SmartDNS.serverFailure(Data([1, 2, 3])) == nil, "smart dns SERVFAIL ignores a short packet")
+        // DNS over TCP: askTCP against a local server that echoes the query back as the reply (2-byte lengths both ways).
+        let lsock = socket(AF_INET, SOCK_STREAM, 0)
+        var la = sockaddr_in(); la.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); la.sin_family = sa_family_t(AF_INET)
+        la.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var llen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &la) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(lsock, $0, llen) == 0 && getsockname(lsock, $0, &llen) == 0 }
+        } && listen(lsock, 1) == 0
+        if bound {
+            DispatchQueue.global().async {
+                let c = accept(lsock, nil, nil)
+                if let h = SmartDNS.readFull(c, 2), let body = SmartDNS.readFull(c, Int(h[0]) << 8 | Int(h[1])) { _ = SmartDNS.writeAll(c, h + body) }
+                close(c)
+            }
+            let got = SmartDNS.askTCP("127.0.0.1", q, timeout: 2, port: UInt16(bigEndian: la.sin_port))
+            check(got == q, "smart dns askTCP round trip = \(got.map { [UInt8]($0) } ?? [])")
+        } else {
+            check(false, "smart dns check could not open a local TCP port")
+        }
+        close(lsock)
+        check(SmartDNS.askTCP("127.0.0.1", q, timeout: 1, port: 1) == nil, "smart dns askTCP to a closed port gives nil")
+        // serveTCP: a malformed (too short) query ends the client without a reply.
+        var pair: [Int32] = [0, 0]
+        if socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 {
+            DispatchQueue.global().async { SmartDNS.shared.serveTCP(pair[1]) }
+            _ = SmartDNS.writeAll(pair[0], [0, 3, 1, 2, 3])
+            var tv = timeval(tv_sec: 3, tv_usec: 0)
+            setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            check(SmartDNS.readFull(pair[0], 2) == nil, "smart dns TCP: a malformed query gets no reply and the client is closed")
+            close(pair[0])
+        }
         // OpenVPN: a profile's "mute" can hide the PUSH_REPLY line FiveT reads the DNS servers from; the last "mute" wins.
         var ovpn = Connection(); ovpn.ovpnProfile = "client\nmute 3"
         check(OpenVPNProfile.forLaunch(ovpn, code: nil).hasSuffix("mute 3\nmute 0\n"), "openvpn launch profile ends with mute 0")

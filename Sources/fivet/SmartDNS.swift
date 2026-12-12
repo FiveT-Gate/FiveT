@@ -42,6 +42,7 @@ final class SmartDNS {
     private var decisions: [String: (company: String?, until: Date)] = [:]
     private var fd: Int32 = -1
     private var source: DispatchSourceRead?
+    private var tcpSource: DispatchSourceRead?
     /// For the hourly summary in the log (the review before a release reads it from the journal).
     private var stats = (total: 0, company: 0, normal: 0, none: 0)
     private var companyNames = Set<String>(), failedNames = Set<String>()
@@ -120,6 +121,7 @@ final class SmartDNS {
         src.setEventHandler { [weak self] in self?.receive() }
         src.resume()
         source = src
+        startTCP()
         let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         t.schedule(deadline: .now() + 3600, repeating: 3600, leeway: .seconds(60))
         t.setEventHandler { [weak self] in self?.summarize() }
@@ -144,10 +146,80 @@ final class SmartDNS {
         }
     }
 
+    /// DNS over TCP on the same address and port: macOS asks again over TCP when an answer came back truncated
+    /// (too big for UDP), and found no listener before, so such names did not resolve at all.
+    private func startTCP() {
+        let s = socket(AF_INET, SOCK_STREAM, 0)
+        guard s >= 0 else { return }
+        var one: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = Self.port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        guard ok == 0, listen(s, 16) == 0 else {
+            Log.shared.write("smart dns: cannot listen for TCP on 127.0.0.1:\(Self.port) (\(String(cString: strerror(errno)))); very large answers will not resolve", level: .error)
+            close(s); return
+        }
+        let src = DispatchSource.makeReadSource(fileDescriptor: s, queue: DispatchQueue(label: "app.fivet.smartdns.tcp"))
+        src.setEventHandler { [weak self] in
+            let c = accept(s, nil, nil)
+            guard c >= 0 else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let self else { close(c); return }
+                self.serveTCP(c)
+            }
+        }
+        src.resume()
+        tcpSource = src
+    }
+
+    /// One TCP client: each query is a 2-byte length then the message, and so is each reply. Closes the socket.
+    func serveTCP(_ c: Int32) {
+        defer { close(c) }
+        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var one: Int32 = 1
+        setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        while let head = Self.readFull(c, 2) {
+            let n = Int(head[0]) << 8 | Int(head[1])
+            guard n > 12, let q = Self.readFull(c, n) else { return }
+            let query = Data(q)
+            guard let reply = answer(query, tcp: true) ?? Self.serverFailure(query), reply.count <= 0xFFFF,
+                  Self.writeAll(c, [UInt8(reply.count >> 8), UInt8(reply.count & 0xFF)] + [UInt8](reply)) else { return }
+        }
+    }
+
+    /// Exactly `n` bytes from a stream socket, or nil when it closes, fails or times out first.
+    static func readFull(_ fd: Int32, _ n: Int) -> [UInt8]? {
+        var buf = [UInt8](repeating: 0, count: n)
+        var got = 0
+        while got < n {
+            let r = buf.withUnsafeMutableBytes { recv(fd, $0.baseAddress! + got, n - got, 0) }
+            guard r > 0 else { return nil }
+            got += r
+        }
+        return buf
+    }
+
+    static func writeAll(_ fd: Int32, _ bytes: [UInt8]) -> Bool {
+        var sent = 0
+        while sent < bytes.count {
+            let r = bytes.withUnsafeBytes { send(fd, $0.baseAddress! + sent, bytes.count - sent, 0) }
+            guard r > 0 else { return false }
+            sent += r
+        }
+        return true
+    }
+
     // MARK: Deciding
 
     /// The reply for one query: from the company DNS that knows the name as one of its own, else the normal DNS.
-    func answer(_ query: Data) -> Data? {
+    /// `tcp`: the client asked over TCP, so a truncated answer is fetched whole (over TCP) before it goes back.
+    func answer(_ query: Data, tcp: Bool = false) -> Data? {
         guard let name = Self.questionName(query) else { return nil }
         lock.lock(); let comps = Array(companies.values); lock.unlock()
         let normal = Self.normalServers(excluding: Set(comps.flatMap(\.servers)))
@@ -156,10 +228,10 @@ final class SmartDNS {
         let group = DispatchGroup()
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            for server in normal { if let r = Self.ask(server, query, timeout: 2) { normalReply = r; break } }
+            for server in normal { if let r = Self.ask(server, query, timeout: 2, tcp: tcp) { normalReply = r; break } }
             group.leave()
         }
-        if let c = decide(name, comps), let r = Self.first(c.servers, query, timeout: 1.5) { record(name, company: true); return r }
+        if let c = decide(name, comps), let r = Self.first(c.servers, query, timeout: 1.5, tcp: tcp) { record(name, company: true); return r }
         group.wait()
         record(name, company: normalReply == nil ? nil : false)
         return normalReply
@@ -218,13 +290,13 @@ final class SmartDNS {
 
     /// The first server's reply, trying them in order. A plain loop: `lazy.compactMap { ask }.first` asks
     /// twice (once to find the answer, once to read it) and traps when the second ask times out.
-    static func first(_ servers: [String], _ packet: Data, timeout: Double) -> Data? {
-        for server in servers { if let r = ask(server, packet, timeout: timeout) { return r } }
+    static func first(_ servers: [String], _ packet: Data, timeout: Double, tcp: Bool = false) -> Data? {
+        for server in servers { if let r = ask(server, packet, timeout: timeout, tcp: tcp) { return r } }
         return nil
     }
 
     /// One UDP exchange with `server`:53.
-    static func ask(_ server: String, _ packet: Data, timeout: Double) -> Data? {
+    static func ask(_ server: String, _ packet: Data, timeout: Double, tcp: Bool = false) -> Data? {
         let s = socket(AF_INET, SOCK_DGRAM, 0)
         guard s >= 0 else { return nil }
         defer { close(s) }
@@ -240,10 +312,46 @@ final class SmartDNS {
         }
         guard sent == packet.count else { return nil }
         var buf = [UInt8](repeating: 0, count: 4096)
-        // shortcut: UDP only; a truncated answer goes back truncated and the client's TCP retry finds no listener.
         let n = recv(s, &buf, buf.count, 0)
         guard n >= 12, buf[0] == packet[packet.startIndex], buf[1] == packet[packet.startIndex + 1] else { return nil }
+        // Truncated: a UDP client gets it as it is (and asks again over TCP); a TCP client gets the whole answer.
+        if tcp, buf[2] & 0x02 != 0, let whole = askTCP(server, packet, timeout: timeout + 1) { return whole }
         return Data(buf[0..<n])
+    }
+
+    /// One DNS exchange over TCP with `server`:`port`, the connect included in `timeout`.
+    static func askTCP(_ server: String, _ packet: Data, timeout: Double, port: UInt16 = 53) -> Data? {
+        let s = socket(AF_INET, SOCK_STREAM, 0)
+        guard s >= 0 else { return nil }
+        defer { close(s) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, server, &addr.sin_addr) == 1 else { return nil }
+        var one: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        // Not blocking while connecting: a server that never answers would hold the thread for over a minute.
+        let flags = fcntl(s, F_GETFL, 0)
+        _ = fcntl(s, F_SETFL, flags | O_NONBLOCK)
+        let r = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        if r != 0 {
+            guard errno == EINPROGRESS else { return nil }
+            var p = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
+            guard poll(&p, 1, Int32(timeout * 1000)) == 1 else { return nil }
+            var err: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            guard getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len) == 0, err == 0 else { return nil }
+        }
+        _ = fcntl(s, F_SETFL, flags)
+        var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - Double(Int(timeout))) * 1_000_000))
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        guard packet.count <= 0xFFFF, writeAll(s, [UInt8(packet.count >> 8), UInt8(packet.count & 0xFF)] + [UInt8](packet)),
+              let head = readFull(s, 2) else { return nil }
+        let n = Int(head[0]) << 8 | Int(head[1])
+        guard n >= 12, let body = readFull(s, n), body[0] == packet[packet.startIndex], body[1] == packet[packet.startIndex + 1] else { return nil }
+        return Data(body)
     }
 
     /// The first question's name ("jira.example.com"), or nil for a malformed packet.
