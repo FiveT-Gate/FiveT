@@ -249,7 +249,8 @@ final class SmartDNS {
         var found: Company?
         let probe = Self.aQuery(name)
         for c in comps {
-            guard let r = Self.first(c.servers, probe, timeout: 0.8) else { continue }
+            // tcp: a big company answer comes back truncated over UDP, often with no records at all.
+            guard let r = Self.first(c.servers, probe, timeout: 0.8, tcp: true) else { continue }
             let own = Self.aRecords(r).filter {
                 VPNManager.ipv4($0, isCoveredBy: c.routes) && !VPNManager.ipv4($0, isCoveredBy: Self.filterPage)
                     && !(vpnUp && c.proxies.contains($0))
