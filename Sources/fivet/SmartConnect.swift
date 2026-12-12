@@ -154,6 +154,18 @@ final class SmartConnect: ObservableObject {
         await NetBird.shared.refresh()
     }
 
+    /// A subscription's server list may be old: it is fetched again before its servers are checked. A failed
+    /// update changes nothing, and the check goes on with the servers saved.
+    private func updateSubscriptions(_ list: [Entry]) async {
+        for e in list where !e.builtIn {
+            if Task.isCancelled { return }
+            guard let c = store.connection(id: e.id), !c.v2raySubscription.isEmpty else { continue }
+            step = "Updating \(e.name)…"
+            let out = await VPNImport.updateSubscription(id: e.id)
+            if out.lines.first?.hasPrefix("Could not") != true { forget(e.id) }   // its servers changed: old scores say nothing
+        }
+    }
+
     private func begin() {
         guard !running, entries.contains(where: isOn) else { return }
         running = true
@@ -167,6 +179,7 @@ final class SmartConnect: ObservableObject {
         task = Task {
             await self.refreshBuiltIn()
             let list = self.entries.filter(self.isOn)
+            await self.updateSubscriptions(list)
             let before = self.upNow()
             let outcome = await self.run(list)
             let cancelled = Task.isCancelled
