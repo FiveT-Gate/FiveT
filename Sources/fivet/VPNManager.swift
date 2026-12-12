@@ -1841,6 +1841,8 @@ final class VPNManager: ObservableObject {
 
     private func failOver(from s: TunnelSession) -> Bool {
         let all = Self.failoverRing(ConnectionStore.shared.connections, off: ConnectionStore.shared.smartOff, from: s.connection.id)
+        // A Smart Connect run is already choosing the next VPN: a second switch would stop the one it is trying.
+        guard !MainActor.assumeIsolated({ SmartConnect.shared.running }) else { return false }
         guard ConnectionStore.shared.autoFailover, s.connection.isOtherVPN,
               let i = all.firstIndex(where: { $0.id == s.connection.id }), all.count > 1 else { return false }
         // The best-scored of the others (Smart Connect's scores), else the next in the list.

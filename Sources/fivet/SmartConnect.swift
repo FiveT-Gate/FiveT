@@ -157,6 +157,8 @@ final class SmartConnect: ObservableObject {
     /// A subscription's server list may be old: it is fetched again before its servers are checked. A failed
     /// update changes nothing, and the check goes on with the servers saved.
     private func updateSubscriptions(_ list: [Entry]) async {
+        // The kill switch is blocking: the subscription's panel cannot be reached, and each try would wait 20 s.
+        if vpn.killSwitchActive { return }
         for e in list where !e.builtIn {
             if Task.isCancelled { return }
             guard let c = store.connection(id: e.id), !c.v2raySubscription.isEmpty else { continue }
