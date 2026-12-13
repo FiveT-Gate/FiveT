@@ -367,6 +367,9 @@ final class MCPServer: ObservableObject {
         it is idempotent. One VPN (OpenVPN, V2Ray, Outline) is up at a time, next to Forti connections: connect \
         disconnects the VPN that is up first, the same as clicking another VPN in the menu, and leaves Forti \
         connections alone. disconnect stops it, with or without a name. \
+        NetBird (the mesh VPN app, when installed) is reached by the name "NetBird" in connect and disconnect \
+        (FiveT types its SSO login when needed; it runs next to the other VPNs); get_status and \
+        list_connections show it under "netbird". \
         get_status reports the most recent tunnel at the top level and every tunnel under "sessions". \
         With the kill switch on (Settings → General), a V2Ray, Outline or full-tunnel OpenVPN connection that \
         drops leaves the Mac's internet blocked until it is back or disconnect is called: get_status then has \
@@ -426,14 +429,14 @@ final class MCPServer: ObservableObject {
 enum MCPTools {
     static let definitions: [[String: Any]] = [
         tool("get_status",
-             "Current VPN state (disconnected / connecting / connected / disconnecting), which connection, uptime, progress detail, last error, and once connected the network facts: interface, tunnel IP, DNS servers, search domains, routes pushed by the gateway, the Mac's own interface and address the tunnel runs over (outer_interface / outer_ip; when that address disappears, e.g. on a move to another Wi-Fi network, FiveT reconnects the tunnel, or disconnects it when auto-reconnect is off), and split-DNS state. The top level describes one tunnel (one that is changing state first, else the most recently connected); \"sessions\" lists every tunnel the same way and \"active_connections\" their names. \"kill_switch_blocking\" is true while the kill switch blocks the Mac's internet because a VPN dropped.",
+             "Current VPN state (disconnected / connecting / connected / disconnecting), which connection, uptime, progress detail, last error, and once connected the network facts: interface, tunnel IP, DNS servers, search domains, routes pushed by the gateway, the Mac's own interface and address the tunnel runs over (outer_interface / outer_ip; when that address disappears, e.g. on a move to another Wi-Fi network, FiveT reconnects the tunnel, or disconnects it when auto-reconnect is off), and split-DNS state. The top level describes one tunnel (one that is changing state first, else the most recently connected); \"sessions\" lists every tunnel the same way and \"active_connections\" their names. \"kill_switch_blocking\" is true while the kill switch blocks the Mac's internet because a VPN dropped. \"netbird\" is NetBird's state when its app is installed.",
              properties: ["exit_ip": ["type": "boolean", "default": false, "description": "true also asks checkip.amazonaws.com twice (an outside request: that service sees the Mac's address): the normal way (\"exit_ip.vpn\", the address through the VPN) and over Wi-Fi/Ethernet around the VPN (\"exit_ip.direct\")."]],
              readOnly: true),
         tool("list_connections",
-             "The saved VPN connections: name, gateway, username, one-time-code mode, split-DNS domains, last successful connect time, last error, and each one's state (one Forti connection and one VPN can be connected together; two VPNs cannot). Never includes passwords.",
+             "The saved VPN connections: name, gateway, username, one-time-code mode, split-DNS domains, last successful connect time, last error, and each one's state (one Forti connection and one VPN can be connected together; two VPNs cannot). \"netbird\" describes NetBird when its app is installed (connect it with the name \"NetBird\"). Never includes passwords.",
              readOnly: true),
         tool("connect",
-             "Connect to a saved VPN connection by name. One VPN (OpenVPN, V2Ray, Outline) is up at a time: another VPN that is up is disconnected first; Forti connections are not touched. Idempotent: if that connection is already up it returns outcome \"already_connected\" with the uptime and does not reconnect. By default waits until the tunnel is up or the attempt failed and returns the resulting status with network facts. After failed logins to a gateway FiveT stops (one more failure gets the Mac's internet address banned there): it then returns outcome \"login_limit_reached\" without logging in. Never retry that; the user decides, in FiveT's menu.",
+             "Connect to a saved VPN connection by name, or to NetBird with the name \"NetBird\" (when its app is installed; FiveT types its SSO login if needed, and other VPNs stay up). One VPN (OpenVPN, V2Ray, Outline) is up at a time: another VPN that is up is disconnected first; Forti connections are not touched. Idempotent: if that connection is already up it returns outcome \"already_connected\" with the uptime and does not reconnect. By default waits until the tunnel is up or the attempt failed and returns the resulting status with network facts. After failed logins to a gateway FiveT stops (one more failure gets the Mac's internet address banned there): it then returns outcome \"login_limit_reached\" without logging in. Never retry that; the user decides, in FiveT's menu.",
              properties: [
                 "name": ["type": "string", "description": "Connection name as shown by list_connections (case-insensitive; the id also works)."],
                 "timeout_seconds": ["type": "integer", "minimum": 5, "maximum": 300, "default": 60, "description": "How long to wait for the tunnel before returning outcome \"still_connecting\"."],
@@ -450,7 +453,7 @@ enum MCPTools {
                 "timeout_seconds": ["type": "integer", "minimum": 30, "maximum": 600, "default": 180, "description": "How long to wait before returning outcome \"still_running\" (the run goes on; call get_status)."],
              ]),
         tool("disconnect",
-             "Disconnect the VPN connection (by name, or without a name whatever is up). Also stops a reconnect loop and lifts a kill switch block. Waits until the tunnel is down and returns the resulting status. Safe to call when nothing is connected.",
+             "Disconnect the VPN connection (by name, or without a name whatever is up; NetBird only by the name \"NetBird\"). Also stops a reconnect loop and lifts a kill switch block. Waits until the tunnel is down and returns the resulting status. Safe to call when nothing is connected.",
              properties: [
                 "name": ["type": "string", "description": "Connection name as shown by list_connections (case-insensitive; the id also works). Omit to disconnect all."],
              ]),
@@ -534,6 +537,7 @@ enum MCPTools {
         switch name {
         case "get_status":
             var d = withSessions(statusDict(currentStatus()))
+            if let n = netbirdNow() { d["netbird"] = n }
             if args["exit_ip"] as? Bool == true { d["exit_ip"] = NetTools.exitIPs(killSwitchBlocking: onMain { VPNManager.shared.killSwitchActive }) }
             return result(d)
 
@@ -544,8 +548,10 @@ enum MCPTools {
                  VPNManager.shared.connected.compactMap(\.connectionName),
                  ConnectionStore.shared.connections.map { LoginGuard.shared.count(for: $0.loginGuardKey) })
             }
-            return result(["connections": conns.indices.map { summary(conns[$0], states[$0], failedLogins: failed[$0]) },
-                           "active": up.last ?? NSNull(), "active_connections": up])
+            var d: [String: Any] = ["connections": conns.indices.map { summary(conns[$0], states[$0], failedLogins: failed[$0]) },
+                                    "active": up.last ?? NSNull(), "active_connections": up]
+            if let n = netbirdNow() { d["netbird"] = n }
+            return result(d)
 
         case "connect":
             guard let raw = args["name"] as? String, !raw.trimmed.isEmpty else {
@@ -554,6 +560,9 @@ enum MCPTools {
             let timeout = Double(min(max(intArg(args["timeout_seconds"]) ?? 60, 5), 300))
             let wait = (args["wait"] as? Bool) ?? true
             let conns = onMain { ConnectionStore.shared.connections }
+            if resolve(raw, in: conns) == nil, isNetBird(raw) {
+                return netbirdConnect(wait: wait, timeout: args["timeout_seconds"] == nil ? 120 : timeout)
+            }
             guard var c = resolve(raw, in: conns) else {
                 let names = conns.map { "'\($0.name)'" }.joined(separator: ", ")
                 return result(["outcome": "unknown_connection", "message": "No connection called '\(raw)'. Saved connections: \(names)."], isError: true)
@@ -620,6 +629,7 @@ enum MCPTools {
         case "disconnect":
             if let raw = args["name"] as? String, !raw.trimmed.isEmpty {
                 let conns = onMain { ConnectionStore.shared.connections }
+                if resolve(raw, in: conns) == nil, isNetBird(raw) { return netbirdDisconnect() }
                 guard let c = resolve(raw, in: conns) else {
                     let names = conns.map { "'\($0.name)'" }.joined(separator: ", ")
                     return result(["outcome": "unknown_connection", "message": "No connection called '\(raw)'. Saved connections: \(names)."], isError: true)
@@ -949,6 +959,87 @@ enum MCPTools {
             d["ranking"] = ranking
             return result(d, isError: sc.noticeIsError)
         }
+    }
+
+    // MARK: NetBird (a built-in row, not a saved connection)
+
+    private static func nb<T>(_ body: @MainActor (NetBird) -> T) -> T {
+        onMain { MainActor.assumeIsolated { body(NetBird.shared) } }
+    }
+
+    private static func isNetBird(_ raw: String) -> Bool {
+        let r = raw.trimmed.lowercased()
+        return r == "netbird" || r == NetBird.rowID.uuidString.lowercased()
+    }
+
+    /// NetBird's state, asked fresh (one `netbird status`); nil when NetBird is not installed.
+    private static func netbirdNow() -> [String: Any]? {
+        guard NetBird.binary != nil else { return nil }
+        let done = DispatchSemaphore(value: 0)
+        Task { @MainActor in await NetBird.shared.refresh(); done.signal() }
+        _ = done.wait(timeout: .now() + 5)
+        return nb { n in
+            var d: [String: Any] = ["name": "NetBird", "connected": n.connected, "summary": n.summary,
+                                    "state": n.state?.daemon ?? "no_answer", "login_saved": n.account.complete]
+            if let b = n.busy { d["busy"] = b }
+            if let s = n.state {
+                if !s.address.isEmpty { d["address"] = s.address }
+                if !s.name.isEmpty { d["host_name"] = s.name }
+                if !s.peers.isEmpty { d["peers"] = s.peers }
+                if let e = s.sessionEnds { d["login_ends"] = MCPJSON.iso.string(from: e) }
+            }
+            if let note = n.notice, note.isError { d["last_error"] = note.text }
+            return d
+        }
+    }
+
+    /// Like clicking NetBird in the menu: `netbird up`, FiveT typing the SSO login if NetBird asks for it.
+    private static func netbirdConnect(wait: Bool, timeout: Double) -> [String: Any] {
+        guard let d = netbirdNow() else {
+            return result(["outcome": "not_installed", "message": "NetBird is not installed on this Mac."], isError: true)
+        }
+        if d["connected"] as? Bool == true {
+            return result(["netbird": d, "outcome": "already_connected", "message": "NetBird is already connected."])
+        }
+        Log.shared.write("[mcp] NetBird: connect")
+        nb { $0.connect() }   // does nothing while NetBird is already busy
+        if !wait { return result(["netbird": netbirdNow() ?? [:], "outcome": "started", "message": "Connecting NetBird; poll get_status."]) }
+        let began = Date()
+        while Date().timeIntervalSince(began) < timeout {
+            Thread.sleep(forTimeInterval: 0.5)
+            let (up, busy) = nb { ($0.connected, $0.busy != nil) }
+            if up || (!busy && Date().timeIntervalSince(began) > 2) { break }
+        }
+        let n = netbirdNow() ?? [:]
+        if n["connected"] as? Bool == true { return result(["netbird": n, "outcome": "connected", "message": "NetBird is connected."]) }
+        if n["busy"] != nil {
+            return result(["netbird": n, "outcome": "still_connecting", "message": "NetBird is still connecting after \(Int(timeout)) s. Call get_status to follow it, or disconnect to stop."])
+        }
+        let why = (n["last_error"] as? String) ?? "NetBird did not connect (\(n["summary"] as? String ?? "no answer"))."
+        return result(["netbird": n, "outcome": "failed", "message": why], isError: true)
+    }
+
+    private static func netbirdDisconnect() -> [String: Any] {
+        guard let now = netbirdNow() else {
+            return result(["outcome": "not_installed", "message": "NetBird is not installed on this Mac."], isError: true)
+        }
+        let state = now["state"] as? String
+        if now["busy"] == nil, now["connected"] as? Bool != true, state != "Connecting" {
+            return result(["netbird": now, "outcome": "not_connected", "message": "NetBird is not connected."])
+        }
+        Log.shared.write("[mcp] NetBird: disconnect")
+        nb { $0.cancel() }   // stops a connect or login that is under way
+        var began = Date()
+        while nb({ $0.busy != nil }), Date().timeIntervalSince(began) < 10 { Thread.sleep(forTimeInterval: 0.3) }
+        nb { $0.disconnect() }
+        began = Date()
+        Thread.sleep(forTimeInterval: 0.3)
+        while nb({ $0.busy != nil }), Date().timeIntervalSince(began) < 35 { Thread.sleep(forTimeInterval: 0.3) }
+        let n = netbirdNow() ?? [:]
+        let down = n["connected"] as? Bool != true && n["busy"] == nil
+        return result(["netbird": n, "outcome": down ? "disconnected" : "still_disconnecting",
+                       "message": down ? "NetBird disconnected." : (n["last_error"] as? String ?? "NetBird is still disconnecting.")],
+                      isError: !down && n["last_error"] != nil)
     }
 
     static func onMain<T>(_ body: () throws -> T) rethrows -> T {
