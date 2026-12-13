@@ -225,7 +225,10 @@ final class SmartConnect: ObservableObject {
     /// then the one change: the best VPN is connected (the next best if it does not come up, and so on).
     private func run(_ list: [Entry]) async -> Outcome {
         measuredNow = []
+        await openProbes(list)
         await gather(list)
+        vpn.allowThroughBlock([])   // the check is over: only the VPN being connected passes a block again
+        probeIPs = [:]
         testing = nil
         if Task.isCancelled { return .untouched }
         // Best score first (a VPN that opens all of the person's sites before one that does not); then the ones
@@ -353,11 +356,28 @@ final class SmartConnect: ObservableObject {
         }
         guard let c = store.connection(id: e.id) else { return .done(Measure(failure: "Not found")) }
         guard c.isV2Ray else { return .done(remembered[k] ?? Measure(note: "Not tested yet")) }
-        // The block lets only the VPN from before through: a good server would look dead. It is tried by connecting.
-        if vpn.killSwitchActive { return .done(Measure(note: "Not tested: the kill switch is blocking")) }
         if let m = fresh() { return .done(m) }
         return .probe(c)
     }
+
+    /// A server that did not answer its check while the kill switch blocks is not written off: the block may be
+    /// why (a name the Mac's resolver cannot look up through it). It stays in the choice and is tried by connecting.
+    private func blockedMiss(_ m: Measure) -> Measure {
+        m.failure != nil && vpn.killSwitchActive ? Measure(note: "Not tested: the kill switch is blocking") : m
+    }
+
+    /// While the kill switch blocks, the V2Ray and Outline servers this run checks beside the tunnel are let
+    /// through the block, until the check is over (see run).
+    private func openProbes(_ list: [Entry]) async {
+        guard vpn.killSwitchActive else { return }
+        let outbounds = list.filter { !$0.builtIn }.compactMap { store.connection(id: $0.id) }.filter(\.isV2Ray).map(\.v2rayOutbound)
+        let given = outbounds.flatMap { V2RayConfig.serverAddresses(of: $0) }.filter { VPNManager.isIPAddress($0) }
+        let names = outbounds.flatMap { V2RayConfig.serverNames(of: $0) }
+        probeIPs = await Task.detached { VPNManager.lookUp(names, askNetwork: true) }.value
+        vpn.allowThroughBlock(given + probeIPs.values.flatMap { $0 })
+    }
+    /// The addresses openProbes found for the servers' names: a side Xray uses these, the ones the block lets through.
+    private var probeIPs: [String: [String]] = [:]
 
     /// The slow, thorough check of one VPN (a page and a 4 s download, one VPN after the other).
     /// Used by `--check-windscribe smart`, and by Smart Connect when the hidden switch `smartClassic` is on.
@@ -370,7 +390,7 @@ final class SmartConnect: ObservableObject {
             if !e.builtIn { remember(m, for: e, key: k) }
             return m
         case .probe(let c):
-            let m = await probe(c)
+            let m = blockedMiss(await probe(c))
             remember(m, for: e, key: k)
             return m
         }
@@ -432,7 +452,7 @@ final class SmartConnect: ObservableObject {
         var alive: [(entry: Entry, m: Measure)] = []
         for j in jobs {
             guard let r = round[j.entry.id] else { continue }
-            if r.m.failure != nil { results[j.entry.id] = r.m } else { alive.append((j.entry, r.m)) }
+            if r.m.failure != nil { results[j.entry.id] = j.connection == nil ? r.m : blockedMiss(r.m) } else { alive.append((j.entry, r.m)) }
         }
         // The ones that open the most of the person's sites, then the quickest page, get the download.
         alive.sort { a, b in
@@ -581,7 +601,7 @@ final class SmartConnect: ObservableObject {
 
     private func startSide(_ c: Connection) async -> (side: Side?, failure: String?) {
         let port = V2RayConfig.freePort()
-        guard let config = try? V2RayConfig.forProbe(c, port: port, interface: NetworkIdentity.physicalInterface()) else {
+        guard let config = try? V2RayConfig.forProbe(c, port: port, interface: NetworkIdentity.physicalInterface(), serverIPs: probeIPs) else {
             return (nil, "Its server settings are missing")
         }
         let p = Process()

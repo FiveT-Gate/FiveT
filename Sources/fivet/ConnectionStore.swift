@@ -305,7 +305,8 @@ final class ConnectionStore: ObservableObject {
     static func find(_ raw: String, in conns: [Connection]) -> Connection? {
         let q = raw.trimmed
         guard !q.isEmpty else { return nil }
-        if let c = conns.first(where: { $0.name.caseInsensitiveCompare(q) == .orderedSame }) { return c }
+        // The saved name trimmed too: a connection saved as " VPN" could not be reached by any name.
+        if let c = conns.first(where: { $0.name.trimmed.caseInsensitiveCompare(q) == .orderedSame }) { return c }
         if let id = UUID(uuidString: q), let c = conns.first(where: { $0.id == id }) { return c }
         let prefix = conns.filter { $0.name.lowercased().hasPrefix(q.lowercased()) }
         return prefix.count == 1 ? prefix[0] : nil

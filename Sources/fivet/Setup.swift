@@ -62,8 +62,10 @@ enum Setup {
     /// image carries it on every file, and macOS kills a flagged program when it starts);
     /// v9 has the kill switch (`ks-on`, `ks-off`): packet filter rules that block the Mac's internet;
     /// v10 lives under FiveT's new identifier (app.fivet): installed through the admin prompt once, and
-    /// that install removes what earlier FiveTs kept under theirs.
-    static let resolverHelperVersion = "11"
+    /// that install removes what earlier FiveTs kept under theirs;
+    /// v12 lets connections inside the Mac (127.0.0.1) through a kill switch block: they timed out, so
+    /// Smart Connect's checks and the proxy of "VPN for Chosen Apps" did not work while it blocked.
+    static let resolverHelperVersion = "12"
     /// Written by `ks-on`, removed by `ks-off`: there while the kill switch blocks (its pf enable token).
     static let killSwitchTokenFile = "/var/run/app.fivet.pf"
     /// The first helper that has `refresh`: older ones are replaced through the admin prompt, once.
@@ -478,7 +480,9 @@ enum Setup {
       /sbin/pfctl -sr 2>/dev/null | /usr/bin/grep -q 'anchor "com.apple/[*]"' || {
         echo "ERROR:  the Mac's packet filter rules have no com.apple anchor point (another program replaced them): the kill switch cannot block" >&2; exit 5; }
       rules=$(
-        echo "pass out quick on lo0 all"
+        # Without state: a connection inside the Mac (127.0.0.1) leaves on lo0 in both directions, and a
+        # rule with state lets only its first packet out, so every such connection timed out while blocked.
+        echo "pass out quick on lo0 all flags any no state"
         [ -z "$tun" ] || echo "pass out quick on $tun all"
         echo "pass out quick inet from any to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 }"
         echo "pass out quick inet6 from any to { fe80::/10, ff00::/8 }"

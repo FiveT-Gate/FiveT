@@ -813,21 +813,30 @@ enum V2RayConfig {
     /// Smart Connect's background check: nothing but a local SOCKS proxy on `port` that sends everything to `c`'s
     /// server. No tunnel and no routes, so the Mac's own connection (and a VPN that is up) stays as it is.
     /// `interface` (the Wi-Fi or Ethernet card) keeps the check off a VPN that is up, so it measures the server itself.
-    static func forProbe(_ c: Connection, port: Int, interface: String?) throws -> String {
+    /// `serverIPs` (while the kill switch blocks): the server's name is answered from these, the addresses the
+    /// block lets through, instead of a lookup of Xray's own that the block may slow down or answer differently.
+    static func forProbe(_ c: Connection, port: Int, interface: String?, serverIPs: [String: [String]] = [:]) throws -> String {
         guard var proxy = object(c.v2rayOutbound),
               let proto = proxy["protocol"] as? String, protocols.contains(proto.lowercased()) else {
             throw Failure("its server settings are missing")
         }
         proxy["mux"] = nil
         var st = proxy["streamSettings"] as? [String: Any] ?? [:]
-        st["sockopt"] = interface.map { ["interface": $0] }
+        let known = serverIPs.filter { !$0.value.isEmpty }
+        var sockopt: [String: Any] = interface.map { ["interface": $0] } ?? [:]
+        if !known.isEmpty { sockopt["domainStrategy"] = "UseIP" }   // the server's name goes to the hosts below
+        st["sockopt"] = sockopt.isEmpty ? nil : sockopt
         if var tls = st["tlsSettings"] as? [String: Any] { tls["allowInsecure"] = nil; st["tlsSettings"] = tls }
         proxy["streamSettings"] = st
-        return json([
+        var config: [String: Any] = [
             "log": ["loglevel": "warning"],
             "inbounds": [["protocol": "socks", "listen": "127.0.0.1", "port": port, "settings": ["auth": "noauth", "udp": false] as [String: Any]] as [String: Any]],
             "outbounds": [proxy],
-        ] as [String: Any])
+        ]
+        if !known.isEmpty {
+            config["dns"] = ["hosts": Dictionary(known.map { ("full:" + $0.key.lowercased(), $0.value as Any) }, uniquingKeysWith: { a, _ in a })] as [String: Any]
+        }
+        return json(config)
     }
 
     static func forLaunch(_ c: Connection, tun: String?, localDNS: [String], direct: [String],

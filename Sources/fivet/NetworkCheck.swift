@@ -25,6 +25,16 @@ enum NetworkCheck {
         norm("1.2.3.4.5", nil)
         norm("", nil)                           // used to crash: the empty string has no network part
         norm("/24", nil)
+        // Kill switch: OpenVPN lines that mean its tunnel is going down (blocked before the routes go), and ones that do not.
+        for l in ["[srv] Inactivity timeout (--ping-restart), restarting", "Connection reset, restarting [0]",
+                  "SIGTERM[soft,ping-restart] received, process exiting", "Closing TUN/TAP interface",
+                  "AUTH: Received control message: 'RESTART'"] {
+            check(VPNManager.openVPNGoingDown(l), "going down: \(l)")
+        }
+        // A failed key renegotiation can leave the tunnel working on its old key: not a reason to block.
+        for l in ["Initialization Sequence Completed", "TLS Error: local/remote TLS keys are out of sync", "TLS Error: TLS handshake failed", "Peer Connection Initiated with [AF_INET]1.2.3.4:1194"] {
+            check(!VPNManager.openVPNGoingDown(l), "not going down: \(l)")
+        }
         // A VPN that keeps going silent hands over to the next one; a recent switch holds it back.
         let now = Date(), at = { (m: Double) in now.addingTimeInterval(-m * 60) }
         check(!VPNManager.tooUnstable(restarts: [at(5), now], now: now, lastFailover: nil), "2 restarts: stay")

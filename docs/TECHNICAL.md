@@ -126,7 +126,7 @@ the local network, the VPN's server and the Mac's DNS servers, so FiveT can reco
 (`ks-off`) when the tunnel is back, on Disconnect, on **Unblock Internet** in the menu, when FiveT quits,
 and by a restart of the Mac. While the tunnel is up nothing is filtered: its routes carry everything, and
 "Iranian sites go direct" keeps working. A program that ends by itself is blocked about 0.1 s after its
-routes went. Disconnecting by hand, or switching to a Forti connection, never blocks.
+routes went; an OpenVPN that drops is blocked earlier, as soon as it says it is going down. While the kill switch blocks, a Smart Connect run lets the servers of the saved V2Ray and Outline VPNs through for the seconds its check takes, so it can still score them. Disconnecting by hand, or switching to a Forti connection, never blocks.
 
 Split DNS: FiveT installs `/etc/resolver/<domain>` for the DNS suffixes the gateway pushes (Lab pushes
 `corp.example`, `intranet.example`)

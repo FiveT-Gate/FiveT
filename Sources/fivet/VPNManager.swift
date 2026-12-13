@@ -1442,6 +1442,13 @@ final class VPNManager: ObservableObject {
         let c = s.connection
         let error = Self.isOpenVPNError(line)
         Log.shared.write("[\(c.name)] \(line)", level: error ? .error : Self.isOpenVPNChatter(line) ? .debug : .info)
+        // Kill switch: a tunnel that drops takes its routes down before OpenVPN exits, so the block that
+        // comes at its exit would leave the Mac open meanwhile. Blocked as soon as it says it is going down
+        // (a race with its route removal, not a guarantee; a block that fails here is tried again at the exit).
+        if s.blockOnExit != nil, Self.openVPNGoingDown(line) {
+            Log.shared.write("[\(c.name)] kill switch: OpenVPN is going down, blocking now")
+            blockInternet(for: s)
+        }
 
         if line.contains("Peer Connection Initiated") {
             if s.sentCredentials && !s.authenticated {
@@ -1515,6 +1522,15 @@ final class VPNManager: ObservableObject {
         return nil
     }
 
+    /// OpenVPN starts tearing its tunnel down after this line (FiveT's helper turns its own restarts into
+    /// an exit). Only lines that always end the run: a false match would block a tunnel that keeps working.
+    static func openVPNGoingDown(_ line: String) -> Bool {
+        let markers = ["Inactivity timeout (--ping-restart)", "Inactivity timeout (--ping-exit)", "Connection reset, restarting",
+                       "Received control message: 'RESTART", "received, process exiting",
+                       "Closing TUN/TAP interface"]
+        return markers.contains { line.contains($0) }
+    }
+
     private static func isOpenVPNError(_ line: String) -> Bool {
         let markers = ["ERROR:", "sudo:", "AUTH_FAILED", "Options error", "Exiting due to fatal error", "TLS Error",
                        "TLS handshake failed", "VERIFY ERROR", "Cannot resolve host", "RESOLVE: Cannot", "Connection refused",
@@ -1557,6 +1573,7 @@ final class VPNManager: ObservableObject {
     private func processEnded(_ proc: Process, _ s: TunnelSession, blocked: Bool = false) {
         if blocked {
             killSwitchActive = true
+            blockArgs = killSwitchAddresses(s)
             // A stop the user asked for just as the program ended by itself is still their stop.
             if s.stopRequested && !s.restartRequested { releaseKillSwitch() }
             else { Log.shared.write("[\(s.name)] kill switch: the VPN ended, so the Mac's internet is blocked until it is back") }
@@ -2287,11 +2304,31 @@ final class VPNManager: ObservableObject {
     /// reconnect; `ks-off` lifts it when the tunnel is back or the user disconnects. A Forti
     /// connection only carries its office's addresses, so there is nothing to guard.
     /// shortcut: a program that ends by itself is blocked a moment (about 0.1 s) after its routes
-    /// went; filtering all the time would close that, but would also stop Xray's own direct
+    /// went (an OpenVPN that drops is blocked earlier, when it says it is going down: openVPNGoingDown); filtering all the time would close that, but would also stop Xray's own direct
     /// connections ("Iranian sites go direct"). Upgrade if that moment ever matters.
     private func arm(_ s: TunnelSession) {
         let wanted = ConnectionStore.shared.killSwitch && s.connection.isOtherVPN && s.pendingNetwork.fullTunnel
         s.blockOnExit = wanted ? killSwitchAddresses(s) : nil
+    }
+
+    /// What the block that is on was given (the tunnel a V2Ray run is opening, then addresses), without `probeServers`.
+    private var blockArgs: [String] = []
+    /// The servers Smart Connect is checking beside the tunnel (see allowThroughBlock).
+    private var probeServers: [String] = []
+
+    /// Smart Connect checks V2Ray and Outline servers beside the tunnel: while the kill switch blocks, the block
+    /// lets these addresses (the saved VPNs' servers) through as well for the seconds the check takes, or every
+    /// one would look dead. Empty again right after the check.
+    /// shortcut: any program reaches these addresses meanwhile (a server behind a CDN shares its address with
+    /// websites), as it does the dropped VPN's own server during any block; upgrade: pass only Xray's traffic.
+    func allowThroughBlock(_ ips: [String]) {
+        let wanted = Array(Set(ips.filter(Self.isIPAddress))).sorted().prefix(64).map { $0 }
+        guard wanted != probeServers else { return }
+        probeServers = wanted
+        guard killSwitchActive else { return }
+        Log.shared.write(wanted.isEmpty ? "kill switch: Smart Connect's check is over, its servers no longer pass the block"
+                                        : "kill switch: letting the \(wanted.count) server address(es) Smart Connect is checking through the block")
+        Self.killSwitchHelper(["ks-on"] + blockArgs + probeServers)
     }
 
     /// What stays reachable while blocked: the VPN's server and the Mac's own DNS servers.
@@ -2302,8 +2339,12 @@ final class VPNManager: ObservableObject {
     /// Blocks the Mac's internet for `s` now, or updates what the block lets through (`tun`: the
     /// tunnel a V2Ray run is about to open, so its check that the server carries traffic gets out).
     private func blockInternet(for s: TunnelSession, tun: String? = nil) {
+        let armed = s.blockOnExit
         s.blockOnExit = nil
-        guard Self.killSwitchHelper(["ks-on"] + (tun.map { [$0] } ?? []) + killSwitchAddresses(s)) else { return }
+        let args = (tun.map { [$0] } ?? []) + killSwitchAddresses(s)
+        // Not blocked: a program that was armed stays so, and its exit tries again.
+        guard Self.killSwitchHelper(["ks-on"] + args + probeServers) else { s.blockOnExit = armed; return }
+        blockArgs = args
         if !killSwitchActive { Log.shared.write("[\(s.name)] kill switch: the Mac's internet is blocked until the VPN is back") }
         killSwitchActive = true
     }
@@ -2314,6 +2355,7 @@ final class VPNManager: ObservableObject {
         for s in live { s.blockOnExit = nil }
         guard killSwitchActive, Self.killSwitchHelper(["ks-off"]) else { return }
         killSwitchActive = false
+        blockArgs = []
         Log.shared.write("kill switch: the Mac's internet is open again")
     }
 
