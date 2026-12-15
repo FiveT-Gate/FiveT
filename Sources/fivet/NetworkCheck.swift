@@ -118,6 +118,14 @@ enum NetworkCheck {
             check(SmartDNS.readFull(pair[0], 2) == nil, "smart dns TCP: a malformed query gets no reply and the client is closed")
             close(pair[0])
         }
+        // Smart DNS answers on its own threads, at most maxInFlight at once, and frees each place afterwards.
+        let hold = DispatchSemaphore(value: 0), ran = DispatchSemaphore(value: 0)
+        let taken = (0..<SmartDNS.maxInFlight + 5).filter { _ in SmartDNS.shared.serve { ran.signal(); hold.wait() } }.count
+        check(taken == SmartDNS.maxInFlight, "smart dns serves \(taken) queries at once, the rest are dropped")
+        for _ in 0..<taken { ran.wait(); hold.signal() }
+        var freed = false
+        for _ in 0..<40 where !freed { freed = SmartDNS.shared.serve {}; if !freed { usleep(50_000) } }
+        check(freed, "smart dns takes queries again after a full house")
         // OpenVPN: a profile's "mute" can hide the PUSH_REPLY line FiveT reads the DNS servers from; the last "mute" wins.
         var ovpn = Connection(); ovpn.ovpnProfile = "client\nmute 3"
         check(OpenVPNProfile.forLaunch(ovpn, code: nil).hasSuffix("mute 3\nmute 0\n"), "openvpn launch profile ends with mute 0")

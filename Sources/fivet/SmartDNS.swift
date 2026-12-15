@@ -47,6 +47,23 @@ final class SmartDNS {
     private var stats = (total: 0, company: 0, normal: 0, none: 0)
     private var companyNames = Set<String>(), failedNames = Set<String>()
     private var timer: DispatchSourceTimer?
+    /// Queries being answered now. Each waits on the network for seconds while a tunnel has stalled (after sleep),
+    /// so they run on threads of their own, never on GCD's shared pool: about 64 waiting there stopped every
+    /// background job in the app (no name resolved, connects skipped their setup) until FiveT was restarted
+    /// (a user's office, 2026-12-15).
+    private var inFlight = 0
+    static let maxInFlight = 48
+
+    /// Runs `work` on its own thread; false (nothing run) when `maxInFlight` are busy: the client asks again.
+    func serve(_ work: @escaping () -> Void) -> Bool {
+        lock.lock(); let ok = inFlight < Self.maxInFlight; if ok { inFlight += 1 }; lock.unlock()
+        guard ok else { return false }
+        Thread.detachNewThread { [self] in
+            work()
+            lock.lock(); inFlight -= 1; lock.unlock()
+        }
+        return true
+    }
 
     /// Adds, replaces or (nil) removes one Forti's company DNS. The forwarder runs while FiveT does (an idle
     /// socket): if FiveT ever restarts with a tunnel still pointing here, names keep resolving the normal way.
@@ -137,8 +154,8 @@ final class SmartDNS {
         guard n > 12 else { return }
         let query = Data(buf[0..<n])
         let s = fd
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self, let reply = self.answer(query) ?? Self.serverFailure(query) else { return }
+        _ = serve { [self] in
+            guard let reply = answer(query) ?? Self.serverFailure(query) else { return }
             var to = from
             _ = reply.withUnsafeBytes { r in
                 withUnsafeMutablePointer(to: &to) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(s, r.baseAddress, reply.count, 0, $0, len) } }
@@ -167,10 +184,7 @@ final class SmartDNS {
         src.setEventHandler { [weak self] in
             let c = accept(s, nil, nil)
             guard c >= 0 else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                guard let self else { close(c); return }
-                self.serveTCP(c)
-            }
+            if self?.serve({ self?.serveTCP(c) }) != true { close(c) }
         }
         src.resume()
         tcpSource = src
@@ -227,7 +241,7 @@ final class SmartDNS {
         var normalReply: Data?
         let group = DispatchGroup()
         group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
+        Thread.detachNewThread {   // not GCD's pool: see `inFlight`
             for server in normal { if let r = Self.ask(server, query, timeout: 2, tcp: tcp) { normalReply = r; break } }
             group.leave()
         }

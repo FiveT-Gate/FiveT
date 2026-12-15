@@ -111,7 +111,8 @@ enum WindscribeCLI {
         let drained = DispatchGroup()
         var data = Data()
         drained.enter()
-        DispatchQueue.global().async { data = pipe.fileHandleForReading.readDataToEndOfFile(); drained.leave() }
+        // A thread of its own: this call already holds one of GCD's shared pool, and Smart Connect runs dozens at once.
+        Thread.detachNewThread { data = pipe.fileHandleForReading.readDataToEndOfFile(); drained.leave() }
         var timedOut = false
         if ended.wait(timeout: .now() + timeout) == .timedOut {
             timedOut = true

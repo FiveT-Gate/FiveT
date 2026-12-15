@@ -102,7 +102,9 @@ final class SmartConnect: ObservableObject {
 
     // MARK: The list
 
-    /// My VPNs (OpenVPN, V2Ray, Outline), then the built-in services.
+    /// My VPNs (OpenVPN, V2Ray, Outline), then the built-in services. Not NetBird: FiveT cannot tell whether it
+    /// carries the internet or only its own network, so its "score" was the bare line's, and a run that found no
+    /// VPN ended on it with the kill switch lifted. Smart Connect leaves it as it is, up or down.
     var entries: [Entry] {
         let saved = store.connections.filter(\.isOtherVPN).map { Entry(id: $0.id, name: $0.name, builtIn: false, unavailable: nil) }
         let built = WindscribeMax.all.map { m -> Entry in
@@ -114,10 +116,7 @@ final class SmartConnect: ObservableObject {
             }
             return Entry(id: m.rowID, name: m.backend.title, builtIn: true, unavailable: why)
         }
-        let nb = NetBird.shared
-        let netbird = Entry(id: NetBird.rowID, name: "NetBird", builtIn: true,
-                            unavailable: !nb.installed ? "Not installed" : nb.state?.needsLogin == true ? "Signed out" : nil)
-        return saved + built + [netbird]
+        return saved + built
     }
 
     func isOn(_ e: Entry) -> Bool { e.unavailable == nil && !store.smartOff.contains(e.id) }
@@ -151,7 +150,6 @@ final class SmartConnect: ObservableObject {
     /// while their panel is in front, and their own apps connect and disconnect them too.
     private func refreshBuiltIn() async {
         for m in WindscribeMax.all { await m.refresh() }
-        await NetBird.shared.refresh()
     }
 
     /// A subscription's server list may be old: it is fetched again before its servers are checked. A failed
@@ -163,8 +161,10 @@ final class SmartConnect: ObservableObject {
             if Task.isCancelled { return }
             guard let c = store.connection(id: e.id), !c.v2raySubscription.isEmpty else { continue }
             step = "Updating \(e.name)…"
-            let out = await VPNImport.updateSubscription(id: e.id)
-            if out.lines.first?.hasPrefix("Could not") != true { forget(e.id) }   // its servers changed: old scores say nothing
+            _ = await VPNImport.updateSubscription(id: e.id)
+            // Another server is in use now: the old score says nothing. The same one keeps its score: forgetting it
+            // at every run made each click check the subscription from nothing, and left the failover without a score.
+            if store.connection(id: e.id)?.v2rayOutbound != c.v2rayOutbound { forget(e.id) }
         }
     }
 
@@ -257,7 +257,8 @@ final class SmartConnect: ObservableObject {
                 step = "Checking \(e.name)…"
                 let (m, side) = await quick(c, goal: SmartGoal.custom([]))
                 if let side { stopSide(side) }
-                if Task.isCancelled { return .untouched }
+                // After a connect that failed, the VPN from before is down: `.nothing` puts it back.
+                if Task.isCancelled { return changed ? .nothing : .untouched }
                 if let f = m.failure {
                     results[e.id] = Measure(failure: f)
                     forget(e.id)
@@ -342,8 +343,6 @@ final class SmartConnect: ObservableObject {
             if !e.builtIn, let m = fresh() { return .done(m) }
             return .tunnel
         }
-        // shortcut: NetBird has no scan to read, so it is only scored while it is up. Upgrade: remember that score.
-        if e.id == NetBird.rowID { return .done(Measure(note: "Not tested yet")) }
         if e.builtIn {
             guard let s = WindscribeMax.service(for: e.id) else { return .done(Measure(failure: "Not found")) }
             // The score of the route Connect will take: the best scanned one, or the place and protocol chosen in its panel.
@@ -794,22 +793,6 @@ final class SmartConnect: ObservableObject {
 
     /// Connects `e` the way it is set to connect and waits until it is up or has failed.
     private func connect(_ e: Entry) async -> (ok: Bool, failure: String?) {
-        if e.id == NetBird.rowID {
-            vpn.releaseKillSwitch()   // same reason as below
-            _ = vpn.stopOtherVPNs()
-            for m in WindscribeMax.all { _ = await m.stepAside() }
-            let nb = NetBird.shared
-            nb.connect()
-            let began = Date()
-            // Up to 2 minutes: NetBird may need its SSO login typed by FiveT first.
-            while Date().timeIntervalSince(began) < 120 {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                if Task.isCancelled { nb.cancel(); return (false, nil) }
-                if nb.connected { return (true, nil) }
-                if nb.busy == nil, Date().timeIntervalSince(began) > 2 { break }
-            }
-            return (nb.connected, nb.connected ? nil : (nb.notice?.text ?? "Did not connect"))
-        }
         if e.builtIn {
             guard let m = WindscribeMax.service(for: e.id) else { return (false, "Not found") }
             // shortcut: the kill switch covers FiveT's own VPNs; its block knows no address of this service, which
@@ -840,7 +823,6 @@ final class SmartConnect: ObservableObject {
     private func isUp(_ e: Entry) -> Bool { isUp(e.id) }
 
     func isUp(_ id: UUID) -> Bool {
-        if id == NetBird.rowID { return NetBird.shared.connected }
         return WindscribeMax.service(for: id).map { $0.connected } ?? (vpn.status(for: id)?.phase == .connected)
     }
 
@@ -857,7 +839,6 @@ final class SmartConnect: ObservableObject {
         // run began on an open internet, or goes back to a built-in service, and must not end blocked.
         vpn.stopOtherVPNs(keepBlock: blockedAtStart || before?.builtIn == false)
         for m in WindscribeMax.all { _ = await m.stepAside() }
-        if before?.id != NetBird.rowID, NetBird.shared.connected { NetBird.shared.disconnect() }
         guard let before else { return }
         step = "Back to \(before.name)…"
         _ = await connect(before)
