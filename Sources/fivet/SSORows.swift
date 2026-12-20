@@ -114,8 +114,11 @@ struct SSOIcon: View {
     private static var cache: [String: NSImage] = [:]
 
     private static func key(_ text: String) -> String? {
-        let flat = text.lowercased().filter { $0.isLetter || $0.isNumber }
-        return known.first { flat.contains($0) }
+        let lower = text.lowercased()
+        let flat = lower.filter { $0.isLetter || $0.isNumber }
+        let words = lower.split { !$0.isLetter && !$0.isNumber }
+        // A short key ("eco") must start a word ("ECO IAM"), not sit inside one ("second").
+        return known.first { k in k.count <= 3 ? words.contains { $0.hasPrefix(k) } : flat.contains(k) }
     }
 
     private var image: NSImage? {

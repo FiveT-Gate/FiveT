@@ -41,8 +41,8 @@ final class ConnectionStore: ObservableObject {
     @Published var directProxyUntil: Date? { didSet { persist(); DirectProxy.shared.arm() } }
     /// Settings → General → MCP: run the MCP server so assistants can control the app.
     @Published var mcpEnabled: Bool { didSet { persist() } }
-    /// Settings → General: download updates in the background and install them when no tunnel is up.
-    @Published var autoUpdate: Bool { didSet { persist() } }
+    /// Updates download in the background and install when no tunnel is up.
+    var autoUpdate: Bool { true }   // always on for everyone since 1.34.2 (the maintainer's decision); no switch
 
     /// A host name for bypass_domains: lower case, letters/digits/hyphens in dot-separated labels, at least one dot.
     static func cleanDomain(_ raw: String) -> String? {
@@ -77,7 +77,6 @@ final class ConnectionStore: ObservableObject {
         var directProxyUntil: Date?
         var bypassIran: Bool?   // nil: a file from before this was one setting for all connections
         var mcpEnabled: Bool = true
-        var autoUpdate: Bool = true
         var connections: [Connection] = []
         /// Connections in the file that could not be read. Not saved: CodingKeys leaves it out.
         var unreadable = 0
@@ -85,7 +84,7 @@ final class ConnectionStore: ObservableObject {
         var ssoCodes: [SSOEntry]?
 
         private enum CodingKeys: String, CodingKey {
-            case version, showNameInMenuBar, verboseLogging, verbosePackets, autoReconnect, watchdog, killSwitch, autoFailover, appsOnly, vpnApps, smartOff, bypassIran, bypassDomains, directProxy, directProxyUntil, mcpEnabled, autoUpdate, connections, ssoCodes
+            case version, showNameInMenuBar, verboseLogging, verbosePackets, autoReconnect, watchdog, killSwitch, autoFailover, appsOnly, vpnApps, smartOff, bypassIran, bypassDomains, directProxy, directProxyUntil, mcpEnabled, connections, ssoCodes
         }
         /// One list entry that decodes to nil instead of failing the whole file.
         private struct Lossy: Decodable {
@@ -112,7 +111,6 @@ final class ConnectionStore: ObservableObject {
             directProxy = try c.decodeIfPresent(Bool.self, forKey: .directProxy) ?? false
             directProxyUntil = try? c.decodeIfPresent(Date.self, forKey: .directProxyUntil)
             mcpEnabled = try c.decodeIfPresent(Bool.self, forKey: .mcpEnabled) ?? true
-            autoUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoUpdate) ?? true
             // One connection FiveT cannot read (written by a newer version, say) must not cost the others.
             let all = try c.decodeIfPresent([Lossy].self, forKey: .connections) ?? []
             connections = all.compactMap(\.value)
@@ -179,7 +177,6 @@ final class ConnectionStore: ObservableObject {
         directProxy = loaded.directProxy
         directProxyUntil = loaded.directProxyUntil
         mcpEnabled = loaded.mcpEnabled
-        autoUpdate = loaded.autoUpdate
         isLoading = false
         if seeded || !repaired.isEmpty || loaded.unreadable > 0 { save() }
         if data?.isEmpty == false, seeded || loaded.unreadable > 0 {
@@ -226,7 +223,6 @@ final class ConnectionStore: ObservableObject {
         f.directProxy = directProxy
         f.directProxyUntil = directProxyUntil
         f.mcpEnabled = mcpEnabled
-        f.autoUpdate = autoUpdate
         f.connections = connections
         return f
     }
@@ -287,7 +283,6 @@ final class ConnectionStore: ObservableObject {
         directProxy = f.directProxy
         directProxyUntil = f.directProxyUntil
         mcpEnabled = f.mcpEnabled
-        autoUpdate = f.autoUpdate
         Log.shared.write("imported a .fivet file: \(added) connection(s) added, \(replaced) replaced, \(f.unreadable) unreadable")
         let codes = SSOStore.shared.merge(f.ssoCodes ?? [])
         if codes > 0 { Log.shared.write("imported \(codes) SSO code(s) from the .fivet file") }

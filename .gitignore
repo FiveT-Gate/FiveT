@@ -19,3 +19,5 @@ Sources/fivet/BackupKey.swift
 # Python bytecode holds absolute paths of this Mac: never commit or export it
 __pycache__/
 *.pyc
+# personal Claude Code settings (hidden tools/skills, permissions): never commit
+.claude/settings.local.json
