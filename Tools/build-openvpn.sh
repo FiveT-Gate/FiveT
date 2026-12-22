@@ -11,10 +11,10 @@
 set -eu
 [ -f Tools/build-openvpn.sh ] || { echo "✗ run from the repository folder" >&2; exit 1; }
 
-OVPN_VERSION=2.6.23
-# Checked on 2026-10-12 against the release's GPG signature (OpenVPN security key
+OVPN_VERSION=2.6.24
+# Checked on 2026-12-21 against the release's GPG signature (OpenVPN security key
 # F554A3687412CFFEBDEFE0A312F5F7B42F2B01E7, signing subkey 33DA8C9EAE0EAE8C73172C10822F6DF096D04874).
-OVPN_SHA256=4041c709162bec1325abf5aa8cf27a255cc477c634b15ee310411c701fc40a96
+OVPN_SHA256=159bd402bac1dfba4aafb021bf788be6a18b2238d1214d60fdc6713a72cf1f32
 OVPN_URL=https://github.com/OpenVPN/openvpn/releases/download/v$OVPN_VERSION/openvpn-$OVPN_VERSION.tar.gz
 # Compression, for servers that still use it (comp-lzo, compress lz4); the SHA-256s are Homebrew's.
 LZO_VERSION=2.10
