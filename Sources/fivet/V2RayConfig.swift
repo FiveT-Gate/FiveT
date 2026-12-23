@@ -31,8 +31,8 @@ enum V2RayConfig {
     }
 
     /// The server protocols FiveT runs (the helper accepts the same ones).
-    static let protocols: Set<String> = ["vless", "vmess", "trojan", "shadowsocks", "hysteria"]
-    static let schemes = ["vless", "vmess", "trojan", "ss", "hysteria2", "hy2"]
+    static let protocols: Set<String> = ["vless", "vmess", "trojan", "shadowsocks", "hysteria", "wireguard"]
+    static let schemes = ["vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "wireguard", "wg"]
 
     // MARK: Share links
 
@@ -67,6 +67,9 @@ enum V2RayConfig {
         case "trojan": return try urlStyle(protocol: "trojan", body: body, link: s)
         case "ss": return try shadowsocks(body, link: s)
         case "hysteria2", "hy2": return try urlStyle(protocol: "hysteria", body: body, link: s)
+        case "wireguard", "wg":
+            let p = try split(body)
+            return try wireGuard(user: p.user, host: p.host, port: p.port, query: p.query, name: p.name, link: s)
         default: throw Failure("\(scheme):// links are not supported.")
         }
     }
@@ -345,7 +348,7 @@ enum V2RayConfig {
             }
         }
         walk(obj, name)
-        if found.isEmpty { throw Failure("\(name) holds no VLESS, VMess, Trojan, Shadowsocks (Outline) or Hysteria2 server.") }
+        if found.isEmpty { throw Failure("\(name) holds no VLESS, VMess, Trojan, Shadowsocks (Outline), Hysteria2 or WireGuard server.") }
         return (found, [])
     }
 
@@ -425,6 +428,7 @@ enum V2RayConfig {
     /// The server an outbound connects to.
     static func server(of out: [String: Any]) -> (String, Int) {
         let settings = out["settings"] as? [String: Any] ?? [:]
+        if let peer = (settings["peers"] as? [[String: Any]])?.first { return hostPort(peer["endpoint"] as? String ?? "") ?? ("", 0) }   // WireGuard
         let first = (settings["vnext"] as? [[String: Any]])?.first ?? (settings["servers"] as? [[String: Any]])?.first ?? settings
         let host = (first["address"] as? String)?.trimmed ?? ""
         let port = (first["port"] as? Int) ?? Int(first["port"] as? String ?? "") ?? 0
@@ -437,6 +441,9 @@ enum V2RayConfig {
     /// https:// lines are returned as subscriptions to fetch.
     static func importText(_ text: String, name: String = "Pasted config") -> (configs: [Imported], problems: [String], subscriptions: [URL]) {
         var t = text.trimmed
+        if isWireGuardConf(t) {
+            do { return ([try wireGuard(conf: t, name: name)], [], []) } catch { return ([], [error.localizedDescription], []) }
+        }
         if t.hasPrefix("{") || t.hasPrefix("[") {
             do { let r = try importJSON(Data(t.utf8), name: name); return (r.configs, r.problems, []) } catch { return ([], [error.localizedDescription], []) }
         }
@@ -669,6 +676,7 @@ enum V2RayConfig {
     /// What the list and the detail title call a connection: Outline for a Shadowsocks server that came
     /// as an Outline key (`outline=1`) or an ssconf:// address, Shadowsocks for any other, Xray for the rest and for a subscription.
     static func kindLabel(_ c: Connection) -> String {
+        if isWireGuard(c.v2rayOutbound), !c.isSubscription { return summary(c.v2rayOutbound) }
         guard isShadowsocks(c.v2rayOutbound), !c.isSubscription else { return "Xray" }   // what runs it (Xray-core)
         return c.v2rayLink.contains("outline=1") || !c.v2raySubscription.isEmpty ? "Outline" : "Shadowsocks"
     }
@@ -691,6 +699,7 @@ enum V2RayConfig {
         let names = ["vless": "VLESS", "vmess": "VMess", "trojan": "Trojan", "shadowsocks": "Shadowsocks", "hysteria": "Hysteria2"]
         var parts = [names[proto] ?? proto]
         let st = o["streamSettings"] as? [String: Any] ?? [:]
+        if proto == "wireguard" { return st["finalmask"] == nil ? "WireGuard" : "AmneziaWG" }
         if let sec = st["security"] as? String, sec != "none" { parts.append(sec == "reality" ? "Reality" : sec.uppercased()) }
         if let net = st["network"] as? String, net != "tcp", net != "hysteria" { parts.append(net) }
         return parts.joined(separator: " · ")
@@ -763,7 +772,9 @@ enum V2RayConfig {
         func walk(_ v: Any) {
             if let d = v as? [String: Any] {
                 for (k, x) in d {
-                    if k == "address", let s = x as? String { names.insert(s.trimmed.lowercased()) } else { walk(x) }
+                    if k == "address", let s = x as? String { names.insert(s.trimmed.lowercased()) }
+                    else if k == "endpoint", let s = x as? String { if let (h, _) = hostPort(s) { names.insert(h.lowercased()) } }   // WireGuard's server
+                    else { walk(x) }
                 }
             } else if let list = v as? [Any] {
                 list.forEach(walk)
@@ -825,6 +836,7 @@ enum V2RayConfig {
         let known = serverIPs.filter { !$0.value.isEmpty }
         var sockopt: [String: Any] = interface.map { ["interface": $0] } ?? [:]
         if !known.isEmpty { sockopt["domainStrategy"] = "UseIP" }   // the server's name goes to the hosts below
+        if proto.lowercased() == "wireguard" { sockopt["domainStrategy"] = "UseIPv4v6" }
         st["sockopt"] = sockopt.isEmpty ? nil : sockopt
         if var tls = st["tlsSettings"] as? [String: Any] { tls["allowInsecure"] = nil; st["tlsSettings"] = tls }
         proxy["streamSettings"] = st
@@ -853,6 +865,13 @@ enum V2RayConfig {
                 tls["allowInsecure"] = nil   // refused by Xray since 2026
                 st["tlsSettings"] = tls
             }
+            proxy["streamSettings"] = st
+        }
+        if proto.lowercased() == "wireguard" {
+            // Its server's name is answered by Xray's hosts (the addresses FiveT found) only with this set. IPv4 first: with
+            // plain UseIP Xray draws one of all the addresses, and an IPv6 one goes nowhere on most networks.
+            var st = proxy["streamSettings"] as? [String: Any] ?? [:]
+            st["sockopt"] = ["domainStrategy": "UseIPv4v6"]
             proxy["streamSettings"] = st
         }
         var rules: [[String: Any]] = tun == nil ? [] : [

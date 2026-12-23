@@ -181,7 +181,51 @@ enum NetworkCheck {
         check(OpenVPNProfile.problems(pinned).isEmpty, "openvpn pinned: the helper's rules still accept the profile")
         check(OpenVPNProfile.pinned(profile, to: [:]) == profile, "openvpn pinned: nothing found changes nothing")
         check(OpenVPNProfile.serverHosts(pinned) == ["192.0.2.9"], "openvpn pinned: the pinned profile still names its proxy")
+        wireGuard(check)
         print(failed == 0 ? "network: all checks passed" : "network: \(failed) check(s) FAILED")
         return failed == 0 ? 0 : 1
+    }
+
+    /// WireGuard and AmneziaWG configs: what is taken, and what is refused with its reason.
+    private static func wireGuard(_ check: (Bool, String) -> Void) {
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="   // made up: the bytes 0 to 31
+        func conf(_ interface: String = "", _ peer: String = "", allowed: String = "0.0.0.0/0, ::/0", endpoint: String = "vpn.example.com:51820") -> String {
+            "# made by a test\r\n[Interface]\r\nPrivateKey = \(key)\r\nAddress = 10.8.0.2/32\r\naddress = fd00::2/128 # v6\r\nDNS = 1.1.1.1\r\n\(interface)\r\n\r\n[Peer]\r\nPublicKey=\(key)\r\nAllowedIPs = \(allowed)\r\nEndpoint = \(endpoint)\r\n\(peer)\r\n"
+        }
+        func read(_ text: String, _ name: String = "home.conf") -> (V2RayConfig.Imported?, String) {
+            let (found, problems, _) = V2RayConfig.importText(text, name: name)
+            return (found.first, problems.first ?? "")
+        }
+        let (plain, _) = read(conf("MTU = 1280", "PersistentKeepalive = 22-30"))
+        let settings = plain?.outbound["settings"] as? [String: Any] ?? [:], peer = (settings["peers"] as? [[String: Any]])?.first ?? [:]
+        check(plain?.name == "home" && plain?.host == "vpn.example.com" && plain?.port == 51820, "wireguard: name, server and port")
+        check(settings["address"] as? [String] == ["10.8.0.2/32", "fd00::2/128"] && settings["mtu"] as? Int == 1280, "wireguard: addresses on two lines, MTU")
+        check(peer["keepAlive"] as? Int == 22 && peer["endpoint"] as? String == "vpn.example.com:51820", "wireguard: endpoint, keepalive range takes the lower end")
+        check(plain?.outbound["streamSettings"] == nil, "wireguard: no disguise in a plain config")
+        check(read(conf(endpoint: "[2001:db8::1]:443")).0?.host == "2001:db8::1", "wireguard: an IPv6 endpoint")
+        let (awg, why) = read(conf("Jc = 3\nJmin = 40\nJmax = 70\nS1 = 0\nS2 = 0\nH1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\nI1 = <b 0xc60000000108><r 100>\nI2 = <t><rc 5>"))
+        let mask = ((awg?.outbound["streamSettings"] as? [String: Any])?["finalmask"] as? [String: Any])?["udp"] as? [[String: Any]]
+        let noise = (mask?.first?["settings"] as? [String: Any])?["noise"] as? [[String: Any]] ?? []
+        check(noise.count == 5 && noise[0]["packet"] as? String == "<b 0xc60000000108><r 100>" && noise[1]["packet"] as? String == "<t><rc 5>" && noise[4]["rand"] as? String == "40-70",
+              "amneziawg: I1, I2, then three junk packets (\(noise.count)) \(why)")
+        for (extra, want) in [("S1 = 68", "S1"), ("H1 = 1234567890\nH4 = 5-9", "H1, H4"), ("HeaderProtectionKey = \(key)", "HeaderProtectionKey"), ("RandomTrailers = on", "RandomTrailers")] {
+            let (found, problem) = read(conf(extra))
+            check(found == nil && problem.contains("(\(want))"), "amneziawg: \(want) is refused by name: \(problem)")
+        }
+        for (text, what) in [(conf(allowed: "10.0.0.0/8, 192.168.1.0/24"), "AllowedIPs"), (conf(endpoint: "vpn.example.com"), "Endpoint"), (conf() + "[Peer]\nPublicKey = \(key)\n", "2 servers"),
+                             (conf().replacingOccurrences(of: "PrivateKey = \(key)", with: "PrivateKey = short"), "PrivateKey"), (conf("Jc = 200\nJmin = 1\nJmax = 2"), "Jc"),
+                             (conf("I1 = <b 0xzz>"), "I1"), (conf("Address = nonsense"), "Address")] {
+            let (found, problem) = read(text)
+            check(found == nil && problem.contains(what) && !problem.contains(key), "wireguard: refused for \(what): \(problem)")
+        }
+        check(read(conf("I1 = <b 0xc6 00 00> <r 10>   <t>")).0 != nil, "amneziawg: spaces inside and between the parts of I1")
+        for part in ["<t>        ", "<b 0x00        >"] {
+            let began = Date(), (found, _) = read(conf("I1 = " + String(repeating: part, count: 200) + "!"))
+            check(found == nil && Date().timeIntervalSince(began) < 1, "amneziawg: a hostile I1 is refused at once")
+        }
+        check(read(conf(allowed: "0.0.0.0/1, 128.0.0.0/1")).0 != nil, "wireguard: the two halves are the whole internet")
+        let link = "wireguard://\(key.replacingOccurrences(of: "=", with: "%3D"))@198.51.100.7:2408?publickey=\(key.replacingOccurrences(of: "=", with: "%3D"))&address=172.16.0.2%2F32&reserved=1%2C2%2C3&mtu=1280#warp"
+        let l = try? V2RayConfig.parse(link: link)
+        check(l?.name == "warp" && l?.host == "198.51.100.7" && (l?.outbound["settings"] as? [String: Any])?["reserved"] as? [Int] == [1, 2, 3], "wireguard link: name, server, reserved")
     }
 }

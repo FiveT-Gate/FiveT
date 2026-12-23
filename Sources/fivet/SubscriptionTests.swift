@@ -34,7 +34,7 @@ final class SubscriptionTests: ObservableObject {
         states[id] = s
     }
 
-    static func isUDP(_ s: V2RayServer) -> Bool { s.outbound.contains("\"protocol\":\"hysteria\"") }
+    static func isUDP(_ s: V2RayServer) -> Bool { s.outbound.contains("\"protocol\":\"hysteria\"") || V2RayConfig.isWireGuard(s.outbound) }
 
     func update(_ id: UUID) {
         change(id) { $0.updating = true }

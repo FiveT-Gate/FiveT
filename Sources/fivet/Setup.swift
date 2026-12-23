@@ -65,7 +65,8 @@ enum Setup {
     /// that install removes what earlier FiveTs kept under theirs;
     /// v12 lets connections inside the Mac (127.0.0.1) through a kill switch block: they timed out, so
     /// Smart Connect's checks and the proxy of "VPN for Chosen Apps" did not work while it blocked.
-    static let resolverHelperVersion = "12"
+    /// v13 lets a V2Ray config use WireGuard, and refuses "script" (Xray's masks can run a Lua file it names).
+    static let resolverHelperVersion = "13"
     /// Written by `ks-on`, removed by `ks-off`: there while the kill switch blocks (its pf enable token).
     static let killSwitchTokenFile = "/var/run/app.fivet.pf"
     /// The first helper that has `refresh`: older ones are replaced through the admin prompt, once.
@@ -349,7 +350,7 @@ enum Setup {
         var n = (i.settings || {}).name
         if (n !== undefined && !/^utun[0-9]{1,3}$/.test(n)) no('tun name ' + n)
       })
-      var outs = ['vless', 'vmess', 'trojan', 'shadowsocks', 'hysteria', 'freedom', 'blackhole', 'dns']
+      var outs = ['vless', 'vmess', 'trojan', 'shadowsocks', 'hysteria', 'wireguard', 'freedom', 'blackhole', 'dns']
       ;(Array.isArray(c.outbounds) ? c.outbounds : [null]).forEach(function (o) {
         if (!o || outs.indexOf(o.protocol) < 0) no('outbound ' + (o && o.protocol))
       })
@@ -362,7 +363,7 @@ enum Setup {
             var l = k.toLowerCase()
             if (seen[l]) no('two keys ' + k)
             seen[l] = true
-            if (l.slice(-4) === 'file' || l === 'masterkeylog') no(k)
+            if (l.slice(-4) === 'file' || l === 'masterkeylog' || l === 'script') no(k)
             walk(v[k])
           })
         } else if (typeof v === 'string') {

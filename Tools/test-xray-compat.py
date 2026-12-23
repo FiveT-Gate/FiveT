@@ -30,6 +30,9 @@ def tls(**more):
 
 
 REALITY = {"publicKey": PBK, "fingerprint": "chrome", "serverName": "www.example.com", "shortId": "ab12", "spiderX": "/"}
+WG = {"secretKey": base64.b64encode(bytes(range(32))).decode(), "address": ["10.8.0.2/24", "fd00::2/128"], "mtu": 1280,
+      "peers": [{"publicKey": base64.b64encode(bytes(range(32))).decode(), "preSharedKey": base64.b64encode(bytes(range(32))).decode(),
+                 "endpoint": "server.example.com:51820", "keepAlive": 25}]}
 HOSTPATH = {"path": "/p", "host": "cdn.example.com"}
 
 VARIANTS = {
@@ -60,6 +63,11 @@ VARIANTS = {
     "hysteria2 salamander": {"protocol": "hysteria", "settings": {"version": 2, "address": "server.example.com", "port": 443},
                              "streamSettings": {"network": "hysteria", "security": "tls", "tlsSettings": tls(alpn=["h3"]), "hysteriaSettings": {"version": 2, "auth": "pw"},
                                                 "finalmask": {"udp": [{"type": "salamander", "settings": {"password": "obfs"}}]}}},
+    "wireguard": {"protocol": "wireguard", "settings": WG, "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4v6"}}},
+    "wireguard reserved": {"protocol": "wireguard", "settings": dict(WG, reserved=[1, 2, 3])},
+    "amneziawg": {"protocol": "wireguard", "settings": WG,
+                  "streamSettings": {"finalmask": {"udp": [{"type": "noise", "settings": {"reset": "120", "noise": [
+                      {"type": "exp", "packet": "<b 0xc60000000108><r 100><rc 5><rd 5><t><c>"}, {"rand": "40-70"}, {"rand": "40-40"}]}}]}}},
 }
 
 

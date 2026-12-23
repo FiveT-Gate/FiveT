@@ -17,7 +17,7 @@ enum OTPMode: String, Codable, CaseIterable, Identifiable {
 }
 
 /// What a connection logs in to: a FortiGate SSL-VPN (openfortivpn), an OpenVPN server, or a
-/// V2Ray server (VLESS, VMess, Trojan, Shadowsocks, Hysteria2; run by Xray).
+/// V2Ray server (VLESS, VMess, Trojan, Shadowsocks, Hysteria2, WireGuard; run by Xray).
 enum VPNKind: String, Codable {
     case fortinet
     case openvpn

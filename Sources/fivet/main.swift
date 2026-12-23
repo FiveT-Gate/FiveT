@@ -72,6 +72,9 @@ if let first = cliArgs.first {
                                                            serverIPs: VPNManager.lookUp(V2RayConfig.serverNames(of: conn.v2rayOutbound)), verbose: false)) ?? "{}"
                     let file = (dir as NSString).appendingPathComponent("\(c.host)-\(c.port).json")
                     try? text.write(toFile: file, atomically: true, encoding: .utf8)
+                    // And Smart Connect's check of it (SOCKS on 127.0.0.1:10899, over en0).
+                    let probe = (try? V2RayConfig.forProbe(conn, port: 10899, interface: "en0")) ?? "{}"
+                    try? probe.write(toFile: (dir as NSString).appendingPathComponent("probe-\(c.host)-\(c.port).json"), atomically: true, encoding: .utf8)
                 }
             }
             for p in problems { print("REFUSED \(p)") }

@@ -274,7 +274,7 @@ struct ConnectionsTab: View {
 
     private func chooseFiles() {
         let panel = NSOpenPanel()
-        panel.message = "Choose OpenVPN profiles (.ovpn), V2Ray/Xray configs (.json), or text files with V2Ray links or Outline keys."
+        panel.message = "Choose OpenVPN profiles (.ovpn), WireGuard or AmneziaWG configs (.conf), V2Ray/Xray configs (.json), or text files with V2Ray links or Outline keys."
         panel.allowedContentTypes = ["ovpn", "conf", "json", "txt"].compactMap { UTType(filenameExtension: $0) } + [.plainText, .json]
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
@@ -293,7 +293,7 @@ struct ConnectionsTab: View {
         } else if let text = pb.string(forType: .string), !text.trimmed.isEmpty {
             run("Add VPN") { await VPNImport.addText(text, from: "the clipboard") }
         } else {
-            show(VPNImport.Outcome(lines: ["The clipboard holds no V2Ray links, Outline key or subscription address. Copy the config or key, and paste again."]), title: "Add VPN")
+            show(VPNImport.Outcome(lines: ["The clipboard holds no WireGuard config, V2Ray links, Outline key or subscription address. Copy the config or key, and paste again."]), title: "Add VPN")
         }
     }
 
@@ -446,7 +446,7 @@ struct ConnectionsTab: View {
                 ConnectionForm(connection: store.binding(for: id))
                     .id(id)
             } else {
-                Text("Select a connection, or press + to add a Forti connection or a VPN: an OpenVPN profile (.ovpn), V2Ray links (vless://, vmess://, trojan://, hysteria2://), an Outline key (ss:// or ssconf://) or a subscription.\n\nOr drop VPN files or links here, or paste them with ⌘V.")
+                Text("Select a connection, or press + to add a Forti connection or a VPN: an OpenVPN profile (.ovpn), a WireGuard or AmneziaWG config (.conf), V2Ray links (vless://, vmess://, trojan://, hysteria2://), an Outline key (ss:// or ssconf://) or a subscription.\n\nOr drop VPN files or links here, or paste them with ⌘V.")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 380)
@@ -828,7 +828,7 @@ struct ConnectionForm: View {
 
     @ViewBuilder private func pingLabel(_ s: V2RayServer) -> some View {
         if SubscriptionTests.isUDP(s) {
-            Text("UDP").font(.caption).foregroundStyle(.secondary).help("Hysteria2 runs over UDP, which the ping test cannot reach.")
+            Text("UDP").font(.caption).foregroundStyle(.secondary).help("This server runs over UDP, which the ping test cannot reach.")
         } else if let ms = test.pings[s.key] {
             Text(ms < 0 ? "No answer" : "\(ms) ms").font(.caption.monospacedDigit())
                 .foregroundStyle(ms < 0 ? Color.red : ms < 300 ? Color.green : ms < 800 ? Color.orange : Color.red)

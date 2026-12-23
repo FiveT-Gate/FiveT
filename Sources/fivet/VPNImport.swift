@@ -56,7 +56,7 @@ enum VPNImport {
         if parsed.problems.count > 5 { out.lines.append("…and \(parsed.problems.count - 5) more that could not be read.") }
         for url in parsed.subscriptions { out.merge(await addSubscription(url)) }
         if parsed.configs.isEmpty && parsed.problems.isEmpty && parsed.subscriptions.isEmpty {
-            out.lines.append("No V2Ray links (vless://, vmess://, trojan://, ss://, hysteria2://), Outline keys (ss://, ssconf://) or subscription address found.")
+            out.lines.append("No WireGuard config, V2Ray links (vless://, vmess://, trojan://, ss://, hysteria2://, wireguard://), Outline keys (ss://, ssconf://) or subscription address found.")
         }
         return out
     }

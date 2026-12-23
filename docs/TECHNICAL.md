@@ -250,7 +250,7 @@ plug-ins and without the management interface**, licenses in `Contents/Resources
 
 ## V2Ray and Outline connections
 
-The **VPN** tab also runs V2Ray-family servers (VLESS, VMess, Trojan, Hysteria2) and **Shadowsocks, which is
+The **VPN** tab also runs V2Ray-family servers (VLESS, VMess, Trojan, Hysteria2), WireGuard and AmneziaWG servers, and **Shadowsocks, which is
 what Outline's access keys are**, all through FiveT's own Xray (`Tools/fetch-xray.sh`, pinned by SHA-256,
 `Contents/Helpers/xray`; helper v5 `xray-run`). It is a full VPN: one TUN takes all of the Mac's traffic and
 its DNS, `.ir` sites and Iranian addresses go direct (a toggle on each connection), and only one VPN
@@ -267,10 +267,14 @@ gets through the server.
   browsers fall back from QUIC to TCP; calls that need UDP do not work through a V2Ray connection yet.
 
 - **Add one:** Settings → **VPN** → **+** → **Paste Links, Keys or Subscription** (or drop text or a file
-  on the tab, or ⌘V). Accepted: `vless://` `vmess://` `trojan://` `hysteria2://` links, Xray JSON files,
+  on the tab, or ⌘V). Accepted: `vless://` `vmess://` `trojan://` `hysteria2://` `wireguard://` links, WireGuard and AmneziaWG `.conf` files, Xray JSON files,
   subscription addresses, and Outline keys: `ss://…` (one server; the `?outline=1` and `#name` parts are read)
   and `ssconf://…` (a *dynamic* key: the address is fetched and answers with the server, so **Refresh** on
   the connection asks it again).
+- **WireGuard and AmneziaWG:** a `.conf` with one server and `AllowedIPs = 0.0.0.0/0`. AmneziaWG's packets ahead of the
+  handshake (`Jc`, `Jmin`, `Jmax`, `I1` to `I5`) are sent by Xray's `noise`. Its other settings (`S1` to `S4`, `H1` to `H4` other than
+  1 to 4, header protection, random trailers) change the packets themselves, which Xray cannot do: such a config is refused by
+  name. `Tools/test-wireguard.py` runs both kinds end to end against a server on this Mac.
 - **From the Outline app:** **+** → **From Outline on this Mac** reads the servers saved in Outline
   (`servers_v1` in its web storage, inside `~/Library/Containers/org.outline.macos.client`), under the names
   they have there. macOS lets another app read those folders only after the user agrees; when it did not,
