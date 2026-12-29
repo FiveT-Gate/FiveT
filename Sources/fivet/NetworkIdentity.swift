@@ -96,18 +96,14 @@ final class NetworkIdentity: NSObject, ObservableObject, CLLocationManagerDelega
     /// command is run and no permission is needed. A VPN that is up does not change it: it is a card of its own.
     /// The Wi-Fi or Ethernet card the Mac reaches its router through ("en0"), whatever VPN is up on top of it.
     nonisolated static func physicalInterface() -> String? {
-        guard let store = SCDynamicStoreCreate(nil, "FiveT" as CFString, nil, nil),
-              let all = SCDynamicStoreCopyMultiple(store, nil, ["State:/Network/Service/[^/]+/IPv4"] as CFArray) as? [String: [String: Any]] else { return nil }
-        let names = all.values.filter { $0["Router"] is String }.compactMap { $0["InterfaceName"] as? String }.filter { $0.hasPrefix("en") }
+        let names = TunnelDNS.services().values.filter { $0["Router"] is String }.compactMap { $0["InterfaceName"] as? String }.filter { $0.hasPrefix("en") }
         let wifi = CWWiFiClient.shared().interface()?.interfaceName
         return names.first { $0 == wifi } ?? names.sorted().first
     }
 
     nonisolated static func read() -> Net? {
-        guard let store = SCDynamicStoreCreate(nil, "FiveT" as CFString, nil, nil),
-              let all = SCDynamicStoreCopyMultiple(store, nil, ["State:/Network/Service/[^/]+/IPv4"] as CFArray) as? [String: [String: Any]] else { return nil }
         let wifi = CWWiFiClient.shared().interface()
-        let cards = all.values.filter { ($0["InterfaceName"] as? String)?.hasPrefix("en") == true && $0["Router"] is String }
+        let cards = TunnelDNS.services().values.filter { ($0["InterfaceName"] as? String)?.hasPrefix("en") == true && $0["Router"] is String }
         guard let s = cards.first(where: { $0["InterfaceName"] as? String == wifi?.interfaceName }) ?? cards.first,
               let ip = s["Router"] as? String else { return nil }
         let onWiFi = (s["InterfaceName"] as? String) == wifi?.interfaceName

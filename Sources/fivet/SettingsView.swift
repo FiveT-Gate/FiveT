@@ -12,7 +12,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 
 /// A disclosure row, as Apple's HIG describes one: a chevron that turns when it opens, a label that says what
 /// is behind it, and the whole row is the click target (DisclosureGroup here opened only from its tiny arrow).
-/// Shared by "Advanced" in the Forti form and "Backup" in General.
+/// Shared by "Advanced" in the Forti form, "DNS" in the OpenVPN form and "Backup" in General.
 private struct DisclosureHeader: View {
     let title: String
     let open: Bool
@@ -41,7 +41,7 @@ private struct DisclosureHeader: View {
 
 /// `connections` lists every connection: Forti (FortiGate), VPNs (OpenVPN, V2Ray, Outline) and the built-in services.
 enum SettingsTab: Hashable, CaseIterable {
-    case connections, sso, general
+    case connections, sso, sharing, general
 
     /// The tab that lists `c`.
     static func of(_ c: Connection) -> SettingsTab { .connections }
@@ -53,6 +53,13 @@ final class SettingsRouter: ObservableObject {
     /// The connection picked on each list tab. The Settings window is released when it closes and its
     /// pages start afresh when it opens again, so the pick has to live here to survive that.
     var picked: [SettingsTab: UUID] = [:]
+    /// Any part of the Settings window is on screen: not hidden, minimized or fully covered.
+    @Published var onScreen = true
+
+    /// Whether somebody can see `tab` now: its page stays in the window while another tab or no window shows.
+    func seen(_ tab: SettingsTab) -> AnyPublisher<Bool, Never> {
+        $tab.combineLatest($onScreen).map { $0 == tab && $1 }.removeDuplicates().eraseToAnyPublisher()
+    }
 }
 
 /// The Settings window's content: one page per tab, built the first time its tab is shown and
@@ -119,11 +126,12 @@ struct SettingsPage: View {
             switch tab {
             case .connections: ConnectionsTab()
             case .sso: SSOTab()
+            case .sharing: SharingTab()
             case .general: GeneralTab()
             }
         }
-        .padding(12)
         .frame(minWidth: 720, minHeight: 540)
+        .overlay(alignment: .top) { Divider() }   // the title bar has the page's colour and no edge of its own
     }
 }
 
@@ -325,11 +333,11 @@ struct ConnectionsTab: View {
         return true
     }
 
-    private func dotColor(_ c: Connection) -> Color {
+    private func status(_ c: Connection) -> StatusDot.Kind {
         switch vpn.status(for: c.id)?.phase {
-        case .connected: return .green
-        case .connecting, .disconnecting: return .orange
-        default: return .secondary.opacity(0.4)
+        case .connected: return .on
+        case .connecting, .disconnecting: return .busy
+        default: return .off
         }
     }
 
@@ -338,16 +346,7 @@ struct ConnectionsTab: View {
     }
 
     private func row(_ c: Connection) -> some View {
-        HStack {
-            Circle().fill(dotColor(c)).frame(width: 8, height: 8)
-            Text(c.name.isEmpty ? "Untitled" : c.name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-            if c.isOtherVPN {
-                Text(c.isV2Ray ? V2RayConfig.kindLabel(c) : "OpenVPN").font(.subheadline).foregroundStyle(.secondary).fixedSize()
-            }
-        }
-        .padding(.vertical, 3)   // a little air between the rows of the Forti and VPN lists
-        .listRowSeparator(.hidden)
-        .tag(c.id)
+        SidebarRow(id: c.id, title: c.name.isEmpty ? "Untitled" : c.name, status: status(c))
     }
 
     var body: some View {
@@ -355,17 +354,19 @@ struct ConnectionsTab: View {
             VStack(spacing: 0) {
                 List(selection: $selection) {
                     // Smart Connect heads the list: a built-in row, never saved, so it cannot be removed.
-                    SmartConnectRow().listRowSeparator(.hidden).tag(SmartConnect.rowID)
+                    SmartConnectRow()
                     // Headers are plain rows, not Section headers: a List pins the first Section header to the top
                     // and draws a line under it, which "Built in" (further down) never had.
                     let forti = shown.filter { !$0.isOtherVPN }, vpns = shown.filter(\.isOtherVPN)
-                    if !forti.isEmpty { sidebarHeader("Forti").padding(.top, 12); ForEach(forti) { row($0) } }
+                    if !forti.isEmpty { sidebarHeader("Company").padding(.top, 12); ForEach(forti) { row($0) } }
                     if !vpns.isEmpty { sidebarHeader("My VPNs").padding(.top, 12); ForEach(vpns) { row($0) } }
                     // Built in: not a saved connection, so it is always here and cannot be removed.
                     sidebarHeader("Built in").padding(.top, 12)
-                    ForEach(WindscribeMax.all, id: \.rowID) { WindscribeMaxRow(m: $0).listRowSeparator(.hidden).tag($0.rowID) }
-                    NetBirdRow(nb: NetBird.shared).listRowSeparator(.hidden).tag(NetBird.rowID)
+                    ForEach(WindscribeMax.all, id: \.rowID) { WindscribeMaxRow(m: $0) }
+                    NetBirdRow(nb: NetBird.shared)
                 }
+                .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)   // the window's own colour, like the title bar and the page: one surface
                 .onPasteCommand(of: [.plainText, .fileURL]) { _ in pasteFromClipboard() }
                 .onAppear {
                     hasOpenVPNConnectProfiles = !OpenVPNProfile.openVPNConnectProfiles().isEmpty
@@ -415,13 +416,13 @@ struct ConnectionsTab: View {
                 .padding(.horizontal, 8).padding(.vertical, 4)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(width: 190)
+            .frame(width: 214)
             .alert(importTitle, isPresented: Binding(get: { importMessage != nil }, set: { if !$0 { importMessage = nil } })) {
                 Button("OK") { importMessage = nil }
             } message: {
                 Text(importMessage ?? "")
             }
-            .alert("Remove \"\(pendingRemoval?.name ?? "")\"?",
+            .alert("Remove “\(pendingRemoval?.name ?? "")”?",
                    isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
                    presenting: pendingRemoval) { c in
                 Button("Remove", role: .destructive) { remove(c) }
@@ -446,11 +447,8 @@ struct ConnectionsTab: View {
                 ConnectionForm(connection: store.binding(for: id))
                     .id(id)
             } else {
-                Text("Select a connection, or press + to add a Forti connection or a VPN: an OpenVPN profile (.ovpn), a WireGuard or AmneziaWG config (.conf), V2Ray links (vless://, vmess://, trojan://, hysteria2://), an Outline key (ss:// or ssconf://) or a subscription.\n\nOr drop VPN files or links here, or paste them with ⌘V.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 380)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                EmptyPage(symbol: "network", title: "No Connection Selected",
+                          text: "Select one in the list, or click + to add one. You can also drop VPN files and links here, or paste them with ⌘V.") {}
             }
         }
         .onAppear {
@@ -482,11 +480,11 @@ struct ConnectionForm: View {
     @ViewState private var qrFailed = false
     /// The Forti form's "Advanced" group (DNS, gateway certificate, extra options) is folded until clicked.
     @ViewState private var advancedOpen = false
+    @ViewState private var dnsOpen = false
     /// The split-DNS fields: their own "DNS" section for OpenVPN, inside "Advanced" for Forti.
     @ViewBuilder private var dnsFields: some View {
         TextField("DNS domains for split DNS", text: $connection.dnsDomains)
-        Text("While connected, look-ups for these domains go to this VPN's DNS servers even when another VPN, or a second tunnel, owns the Mac's default DNS (FiveT writes /etc/resolver/<domain> and removes it on disconnect). The DNS suffixes the \(connection.isOpenVPN ? "server" : "gateway") pushes are added automatically; list any other internal domains here. Needs the helper from the General tab.")
-            .font(.subheadline).foregroundStyle(.secondary)
+        Note("While connected, names in these domains are looked up on this VPN's DNS servers. The domains the \(connection.isOpenVPN ? "server" : "gateway") announces are added by themselves; list any other internal ones here.")
         if let sd = mine?.splitDNS {
             LabeledContent("Split DNS") {
                 Text("\(sd.state)\(sd.detail.isEmpty ? "" : " — " + sd.detail)")
@@ -712,8 +710,6 @@ struct ConnectionForm: View {
             TextField("Name", text: $connection.name)
             LabeledContent("Server") { Text("\(connection.host):" + String(connection.port)).textSelection(.enabled) }   // String: a number in Text gets a thousands separator ("8,388")
             LabeledContent("Type") { Text(V2RayConfig.summary(connection.v2rayOutbound)) }
-            Text("All of the Mac's traffic goes through this server, and names are looked up through it too. Your local network always goes direct, and so do Iranian sites while Bypass Iranian Websites is on (Settings → General).")
-                .font(.subheadline).foregroundStyle(.secondary)
             if !connection.v2raySubscription.isEmpty {
                 LabeledContent("Subscription") {
                     HStack {
@@ -735,7 +731,7 @@ struct ConnectionForm: View {
             }
             if !connection.v2rayLink.isEmpty {
                 HStack {
-                    Text("The link holds this server's ID or password: share it only with people who may use the server.")
+                    Text("Contains your login. Keep it private.")
                         .font(.subheadline).foregroundStyle(.secondary)
                     Spacer()
                     Button("Copy Link") {
@@ -786,7 +782,7 @@ struct ConnectionForm: View {
                           systemImage: test.qualityRunning ? "stop.circle" : "checkmark.seal")
                 }
                 .disabled((test.pinging || test.updating) && !test.qualityRunning)
-                .help("Ping every server, then load a web page and download for 4 s through each one that answered, and score it (0-100). Takes a few seconds a server; the Mac's connection stays as it is.")
+                .help("Ping every server, then load a web page and download for up to 4 s (4 MB at most) through each one that answered, and score it (0-100). Takes a few seconds a server; the Mac's connection stays as it is.")
             }
         }
     }
@@ -814,7 +810,7 @@ struct ConnectionForm: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(s.name).lineLimit(1)
                     Text("\(s.host):" + String(s.port) + " · " + V2RayConfig.summary(s.outbound))
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
                 qualityLabel(s)
@@ -828,12 +824,12 @@ struct ConnectionForm: View {
 
     @ViewBuilder private func pingLabel(_ s: V2RayServer) -> some View {
         if SubscriptionTests.isUDP(s) {
-            Text("UDP").font(.caption).foregroundStyle(.secondary).help("This server runs over UDP, which the ping test cannot reach.")
+            Text("UDP").font(.subheadline).foregroundStyle(.secondary).help("This server runs over UDP, which the ping test cannot reach.")
         } else if let ms = test.pings[s.key] {
-            Text(ms < 0 ? "No answer" : "\(ms) ms").font(.caption.monospacedDigit())
+            Text(ms < 0 ? "No answer" : "\(ms) ms").font(.subheadline.monospacedDigit())
                 .foregroundStyle(ms < 0 ? Color.red : ms < 300 ? Color.green : ms < 800 ? Color.orange : Color.red)
         } else if test.pinging {
-            ProgressView().controlSize(.small)
+            Text("…").font(.subheadline).foregroundStyle(.secondary)   // not a spinner: one per server is hundreds of animations
         }
     }
 
@@ -841,14 +837,14 @@ struct ConnectionForm: View {
         if let m = test.quality[s.key] {
             if let score = m.score {
                 HStack(spacing: 4) {
-                    if let speed = m.speed { Text(String(format: "%.1f Mbit/s", speed)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
-                    Text("\(score)").font(.caption.weight(.bold).monospacedDigit()).foregroundStyle(.white)
+                    if let speed = m.speed { Text(String(format: "%.1f Mbit/s", speed)).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary) }
+                    Text("\(score)").font(.subheadline.weight(.bold).monospacedDigit()).foregroundStyle(.white)
                         .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(score >= 70 ? Color.green : score >= 40 ? Color.orange : Color.red, in: Capsule())
+                        .background(scoreColor(score), in: Capsule())
                 }
                 .help("Quality \(score) of 100: web page in \(Int(m.web ?? 0)) ms, download \(String(format: "%.1f", m.speed ?? 0)) Mbit/s")
             } else {
-                Text("No traffic").font(.caption).foregroundStyle(.red).help(m.failure ?? "")
+                Text("No traffic").font(.subheadline).foregroundStyle(.red).help(m.failure ?? "")
             }
         } else if test.qualityRunning, test.qualityNow == s.key {
             ProgressView().controlSize(.small)
@@ -862,7 +858,7 @@ struct ConnectionForm: View {
         Log.shared.write("[\(connection.name)] server chosen: \(s.name)")
         guard isActive else { return }
         let c = connection
-        vpn.disconnect(id: c.id)
+        vpn.disconnect(id: c.id, forSwitch: true)   // it connects again at once: not a Disconnect
         vpn.connect(c, byUser: true)   // waits for the stop, then starts on the new server
     }
 
@@ -895,8 +891,7 @@ struct ConnectionForm: View {
     }
 
     var body: some View {
-        refreshOVPNCacheIfNeeded()
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             header
             Form {
                 if connection.isSubscription {
@@ -913,28 +908,20 @@ struct ConnectionForm: View {
                         TextField("Realm", text: $connection.realm)
                     }
                 }
-                if connection.isV2Ray {
-                    // No login: the ID or password is part of the server's config.
-                } else if connection.isOpenVPN && !ovpnNeedsLogin {
-                    Section("Login") {
-                        Text("This profile logs in with the certificate inside it: no username or password.")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
+                if connection.isV2Ray || (connection.isOpenVPN && !ovpnNeedsLogin) {
+                    // No login: the ID, password or certificate is part of the server's config.
                 } else {
                 Section("Login") {
                     TextField("Username", text: $connection.username)
                     HStack {
                         if showPassword {
-                            TextField("Password (static part)", text: $connection.password)
+                            TextField("Password", text: $connection.password)
                         } else {
-                            SecureField("Password (static part)", text: $connection.password)
+                            SecureField("Password", text: $connection.password)
                         }
                         // Nothing to show in an empty field: the button appears once there is.
                         if !connection.password.isEmpty {
-                            Button(showPassword ? "Hide" : "Show…") {
-                                if showPassword { showPassword = false; return }
-                                LocalAuth.confirm("show the password") { ok, why in showPassword = ok; revealError = why }
-                            }
+                            RevealButton(what: "the password", shown: $showPassword, error: $revealError)
                         }
                     }
                     Picker("One-time code", selection: $connection.otpMode) {
@@ -953,10 +940,7 @@ struct ConnectionForm: View {
                                 SecureField("TOTP secret", text: $connection.totpSecret)
                             }
                             if !connection.totpSecret.isEmpty {
-                                Button(showSecret ? "Hide" : "Show…") {
-                                    if showSecret { showSecret = false; return }
-                                    LocalAuth.confirm("show the TOTP secret") { ok, why in showSecret = ok; revealError = why }
-                                }
+                                RevealButton(what: "the TOTP secret", shown: $showSecret, error: $revealError)
                             }
                         }
                         // Pasting an otpauth:// link (what a QR code holds) into the field takes the secret
@@ -1012,16 +996,15 @@ struct ConnectionForm: View {
                 }
                 }
                 if !connection.isV2Ray && connection.kind != .fortinet {   // Forti has it inside Advanced
-                Section("DNS") {
-                    dnsFields
+                Section {
+                    DisclosureHeader(title: "DNS", open: dnsOpen,
+                                     help: dnsOpen ? "Hide the DNS settings" : "Show the DNS settings: domains for split DNS") {
+                        dnsOpen.toggle()
+                    }
+                    if dnsOpen { dnsFields }
                 }
                 }
                 if connection.kind == .fortinet {
-                Section {
-                    Toggle("Use Forti only for company networks", isOn: $connection.companyOnly)
-                    Text("Keeps Google, YouTube, AI sites and other websites off the company's network and DNS. Forti carries only the company's networks, and FiveT asks the company's DNS first for every name but uses its answer only when it leads into the company's network, so new company sites keep working with no list to keep. If a company website still does not open, turn this off. Takes effect on the next connect.")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
                 Section {
                     DisclosureHeader(title: "Advanced", open: advancedOpen,
                                      help: advancedOpen ? "Hide the advanced settings" : "Show the advanced settings: DNS, the gateway certificate, extra options") {
@@ -1083,48 +1066,30 @@ struct ConnectionForm: View {
                     }
                 }
             }
+            // Not while drawing: SwiftUI drops a state change made there, and the page showed no server and no login.
+            .onAppear { refreshOVPNCacheIfNeeded() }
+            .onChange(of: connection.ovpnProfile) { _ in refreshOVPNCacheIfNeeded() }
             .formStyle(.grouped)
             .onAppear { lastGoodSecret = connection.totpSecret }
         }
     }
 
-    /// The name of the connection, its state under it, and Connect at the top right: the same header as Windscribe's.
-    private var header: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(connection.name.trimmed.isEmpty ? "Untitled" : connection.name.trimmed)
-                    .font(.title2.weight(.semibold)).lineLimit(1)
-                Text(statusText).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-            }
-            Spacer(minLength: 8)
-            connectButton
+    private var dot: StatusDot.Kind {
+        switch mine?.phase {
+        case .connected: return .on
+        case .connecting, .disconnecting: return .busy
+        default: return .off
         }
-        .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
     }
 
-    @ViewBuilder private var connectButton: some View {
-        switch mine?.phase {
-        case .connecting:   // a click stops the attempt, like Windscribe's button
-            Button { vpn.toggle(connection) } label: {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small).environment(\.colorScheme, .dark)
-                    Text("Connecting…")
-                }
-                .frame(minWidth: 110)
-            }
-            .buttonStyle(.borderedProminent).controlSize(.large)
-            .help("Click to stop connecting")
-        case .connected:
-            Button { vpn.toggle(connection) } label: { Label("Disconnect", systemImage: "xmark.circle").frame(minWidth: 110) }
-                .controlSize(.large)
-        case .disconnecting:
-            Button {} label: {
-                HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Disconnecting…") }.frame(minWidth: 110)
-            }
-            .controlSize(.large).disabled(true)
-        default:
-            Button { connectNow() } label: { Label("Connect", systemImage: "power").frame(minWidth: 110) }
-                .buttonStyle(.borderedProminent).controlSize(.large)
+    private var header: some View {
+        PanelHeader(title: connection.name.trimmed.isEmpty ? "Untitled" : connection.name.trimmed, status: statusText, dot: dot, busy: dot == .busy) {
+            ConnectionMark(id: connection.id, size: 44)
+        } actions: {
+            let toggle = { vpn.toggle(connection, byUser: true) }
+            // While it disconnects there is nothing to stop: the button waits, greyed out.
+            ConnectButton(status: mine?.phase == .disconnecting ? .on : dot, disabled: mine?.phase == .disconnecting,
+                          connect: connectNow, stop: toggle, disconnect: toggle)
         }
     }
 
@@ -1153,6 +1118,7 @@ struct TOTPPreview: View {
             HStack {
                 if let code = TOTP.code(secret: secret, at: ctx.date) {
                     Text("Current code")
+                    Spacer()
                     Text(code).font(.system(.title3, design: .monospaced)).textSelection(.enabled)
                     // The countdown is drawn, not laid out: as a Text, each second's new number made
                     // SwiftUI lay the whole form out again (9 ms a second with Settings open, 6 ms even
@@ -1179,7 +1145,7 @@ struct TOTPPreview: View {
                 }
             }
         }
-        .onReceive(SettingsRouter.shared.$tab.debounce(for: .seconds(0.4), scheduler: RunLoop.main)) { ticking = $0 == tab }
+        .onReceive(SettingsRouter.shared.seen(tab).debounce(for: .seconds(0.4), scheduler: RunLoop.main)) { ticking = $0 }
     }
 }
 
@@ -1282,6 +1248,10 @@ struct SetupSections: View {
                 Toggle("Include packet traces", isOn: $store.verbosePackets)
                     .disabled(!store.verboseLogging)
                     .padding(.leading, 20)
+                if store.verboseLogging {
+                    Text("Both switch themselves off: packet traces after an hour, the detailed log after a day.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
                 HStack {
                     Button("Open Log…") { NSWorkspace.shared.open(Log.shared.fileURL) }
                     Button("Copy Diagnostics") {
@@ -1323,15 +1293,6 @@ struct GeneralTab: View {
     private static let fivetType = UTType(filenameExtension: "fivet") ?? .json
 
     /// Writes every connection and setting to a .fivet file the user picks.
-    private func addVPNApp() {
-        let panel = NSOpenPanel()
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.allowedContentTypes = [.applicationBundle]
-        panel.message = "Choose an app to use the VPN."
-        guard panel.runModal() == .OK, let url = panel.url, !store.vpnApps.contains(url.path) else { return }
-        store.vpnApps.append(url.path)
-    }
-
     private func exportSettings() {
         let panel = NSSavePanel()
         panel.message = "The file is encrypted: only FiveT can open it. It holds your connections with their passwords and one-time-code secrets."
@@ -1378,32 +1339,27 @@ struct GeneralTab: View {
                         }
                     }
                 if let m = loginMessage { Text(m).font(.subheadline).foregroundStyle(.red) }
-                Toggle("Reconnect when the connection drops", isOn: $store.autoReconnect)
-                Toggle("Reconnect when the tunnel stops answering", isOn: $store.watchdog)
                 Toggle("Show the connection name in the menu bar", isOn: $store.showNameInMenuBar)
             }
+            Section("Menu Bar Icon") {
+                MenuBarIconPicker(selection: $store.menuBarIcon)
+            }
+            Section {
+                Toggle("Claude", isOn: $store.antiBanClaude)
+                    .onChange(of: store.antiBanClaude) { _ in AntiBan.apply() }
+                Toggle("ChatGPT", isOn: $store.antiBanChatGPT)
+                    .onChange(of: store.antiBanChatGPT) { _ in AntiBan.apply() }
+            } header: {
+                Text("Anti Ban")
+            } footer: {
+                Note("These work only through a VPN. With no VPN connected they are blocked, so the service never sees your own address.")
+            }
             Section("VPN Settings") {
-                Toggle("Kill Switch", isOn: $store.killSwitch)
-                    .onChange(of: store.killSwitch) { _ in VPNManager.shared.killSwitchChanged() }
-                Text("Blocks internet access if the VPN drops.")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                Toggle("VPN for Chosen Apps", isOn: $store.appsOnly)
-                    .onChange(of: store.appsOnly) { _ in VPNManager.shared.appsModeChanged() }
-                Text("V2Ray and Outline only. Just the apps below use the VPN. Start them from the menu with Open with VPN. Works for Chrome-based apps (Claude, Slack, VS Code), not Safari.")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                if store.appsOnly {
-                    ForEach(store.vpnApps, id: \.self) { path in
-                        HStack {
-                            Text(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent)
-                            Spacer()
-                            Button("Remove") { store.vpnApps.removeAll { $0 == path } }
-                        }
-                    }
-                    Button("Add App…") { addVPNApp() }
-                }
+                Toggle("Block Ads and Trackers", isOn: $store.adBlock)
                 Toggle("Bypass Iranian Websites", isOn: $store.bypassIran)
-                Text("Iranian sites connect directly, without the VPN.")
-                    .font(.subheadline).foregroundStyle(.secondary)
+                ExplainedToggle("Open Some Filtered Sites Directly", detail: "YouTube, Facebook, Reddit, SoundCloud, Vimeo and Pinterest open faster, without the VPN.", isOn: $store.serverlessSites)
+                ExplainedToggle("Kill Switch", detail: "Blocks internet access if the VPN drops.", isOn: $store.killSwitch)
+                    .onChange(of: store.killSwitch) { _ in VPNManager.shared.killSwitchChanged() }
             }
             Section("Updates") {
                 UpdateRow()
@@ -1420,7 +1376,7 @@ struct GeneralTab: View {
                         Button("Import Settings…") { importSettings() }
                         if let m = backupMessage { Text(m).font(.subheadline).foregroundStyle(.secondary) }
                     }
-                    Text("A .fivet file is an encrypted backup of all connections and settings. Import it on another Mac to copy them.")
+                    Text("A .fivet file is an encrypted backup of everything in FiveT: connections, settings, SSO codes, the NetBird login, network names, Smart Connect results and Max scans. Import it on another Mac to copy them.")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
             }
@@ -1430,6 +1386,39 @@ struct GeneralTab: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+/// One tile per icon style, each with the icon as it looks in the menu bar: not connected, then connected.
+private struct MenuBarIconPicker: View {
+    @Binding var selection: MenuBarIcon.Style
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8)], spacing: 8) {
+            ForEach(MenuBarIcon.Style.allCases) { style in
+                let picked = style == selection
+                Button { selection = style } label: {
+                    VStack(spacing: 6) {
+                        HStack(spacing: 12) {
+                            Image(nsImage: MenuBarIcon.off.image(style))
+                            Image(nsImage: MenuBarIcon.connected.image(style))
+                        }
+                        .foregroundStyle(.primary)
+                        Text(style.title).font(.subheadline).foregroundStyle(picked ? .primary : .secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(picked ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.05)))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(picked ? Color.accentColor : .clear, lineWidth: 2))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("\(style.title): not connected, and connected")
+                .accessibilityLabel(style.title)
+                .accessibilityAddTraits(picked ? .isSelected : [])
+            }
+        }
+        .padding(.vertical, 4)
     }
 }
 
@@ -1529,9 +1518,9 @@ struct UpdateRow: View {
 
     private var title: String {
         switch updater.state {
-        case .idle: return "FiveT \(Updater.currentVersion)"
+        case .idle: return "FiveT \(Updater.currentVersion)\(Diag.isBeta(Updater.currentVersion) ? " (beta)" : "")"
         case .checking: return "Checking for updates…"
-        case .upToDate: return "FiveT \(Updater.currentVersion) is up to date"
+        case .upToDate: return "FiveT \(Updater.currentVersion)\(Diag.isBeta(Updater.currentVersion) ? " (beta)" : "") is up to date"
         case .available(let r): return "FiveT \(r.version) is available"
         case .ready(let r): return "FiveT \(r.version) is ready to install"
         case .downloading: return "Downloading FiveT…"
@@ -1557,6 +1546,16 @@ struct UpdateRow: View {
 struct SubscriptionUsageTiles: View {
     let usage: SubscriptionUsage
 
+    /// The end date in the Iranian (Solar Hijri) calendar with English month names, e.g. "26 Azar 1405" (user decision 2026-12-17).
+    private static let shamsiFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .persian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "d MMMM yyyy"
+        return f
+    }()
+    static func shamsi(_ date: Date) -> String { shamsiFormat.string(from: date) }
+
     private static func bytes(_ n: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: n, countStyle: .binary)   // panels count 1024-based ("20.0 GB")
     }
@@ -1566,13 +1565,13 @@ struct SubscriptionUsageTiles: View {
             tile {
                 if usage.unlimitedData {
                     big("Unlimited", symbol: "infinity", color: .green)
-                    Text("\(Self.bytes(usage.used)) used").font(.caption).foregroundStyle(.secondary)
+                    Text("\(Self.bytes(usage.used)) used").font(.subheadline).foregroundStyle(.secondary)
                 } else {
                     let fraction = min(1, Double(usage.used) / Double(usage.total))
                     let color: Color = fraction >= 0.9 ? .red : fraction >= 0.7 ? .orange : .green
                     big(usage.left > 0 ? "\(Self.bytes(usage.left)) left" : "Used up", color: usage.left > 0 ? .primary : .red)
                     ProgressView(value: fraction).tint(color)
-                    Text("\(Self.bytes(usage.used)) of \(Self.bytes(usage.total)) used").font(.caption).foregroundStyle(.secondary)
+                    Text("\(Self.bytes(usage.used)) of \(Self.bytes(usage.total)) used").font(.subheadline).foregroundStyle(.secondary)
                 }
             }
             tile {
@@ -1581,11 +1580,11 @@ struct SubscriptionUsageTiles: View {
                     let color: Color = days <= 3 ? .red : days <= 7 ? .orange : .green
                     big(days > 0 ? "\(days) \(days == 1 ? "day" : "days") left" : "Expired", color: days <= 3 ? .red : days <= 7 ? .orange : .primary)
                     ProgressView(value: Self.timeLeft(daysLeft: days)).tint(color)   // green = time still left
-                    Text((days > 0 ? "Ends " : "Ended ") + end.formatted(date: .abbreviated, time: .omitted))
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text((days > 0 ? "Ends " : "Ended ") + Self.shamsi(end))
+                        .font(.subheadline).foregroundStyle(.secondary)
                 } else {
                     big("Unlimited", symbol: "infinity", color: .green)
-                    Text("No end date").font(.caption).foregroundStyle(.secondary)
+                    Text("No end date").font(.subheadline).foregroundStyle(.secondary)
                 }
             }
         }

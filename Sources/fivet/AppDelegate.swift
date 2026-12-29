@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Combine
+import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
@@ -9,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var settingsWindow: NSWindow?
     private var animTimer: Timer?
     private var animFrame = 0
+    private var animTicks = 0   // since the last hourly perf reading
     private var menuTimer: Timer?
     private var termSignal: DispatchSourceSignal?
     private var menuIsOpen = false
@@ -27,7 +29,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         AppRename.finish()
         installMainMenu()
         SmartConnect.shared.startBackground()   // keeps the scores of the VPNs fresh while one is up
+        AntiBan.apply()   // pf rules do not survive a restart of the Mac
+        VPNManager.watchNetBird()   // from launch, not only once a V2Ray VPN connects: smart DNS takes NetBird's DNS with any VPN or none
         SmartDNS.shared.start()   // early, so a Forti left pointing at it after a restart of FiveT still resolves names
+        startPerfReadings()
+        MainActor.assumeIsolated { NetworkRules.shared.start(); SharedVPN.shared.update() }
         // A new menu bar item goes to the left end of the others, which on a Mac with a notch can
         // be behind the notch, and FiveT starts anew after every update. A VPN's status belongs next
         // to Control Center, among the system icons. macOS keeps a named item's place under this key,
@@ -55,6 +61,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshIcon() }
             .store(in: &cancellables)
+        store.$menuBarIcon
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshIcon() }
+            .store(in: &cancellables)
         NotificationCenter.default.publisher(for: .windscribeScanChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshIcon() }
@@ -71,13 +81,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 .store(in: &cancellables)
         }
         if store.directProxy { DirectProxy.shared.set(on: true); DirectProxy.shared.arm() }
+        store.armLogSwitches()
         // An update that restarted FiveT took its tunnels down: bring back the ones that were up.
         if let ids = UserDefaults.standard.stringArray(forKey: "resumeAfterUpdate") {
             UserDefaults.standard.removeObject(forKey: "resumeAfterUpdate")
-            if store.autoReconnect {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [vpn, store] in
-                    for c in store.connections where ids.contains(c.id.uuidString) { vpn.connect(c) }
-                }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [vpn, store] in
+                for c in store.connections where ids.contains(c.id.uuidString) { vpn.connect(c) }
             }
         }
         // MCP server for AI assistants: follows the switch in Settings → General → MCP.
@@ -94,6 +103,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         term.setEventHandler {
             Log.shared.write("SIGTERM received; quitting")
+            // Something is replacing or restarting FiveT, not the person quitting it: the next launch brings the tunnels back.
+            Updater.rememberTunnelsForRelaunch()
             NSApp.terminate(nil)
         }
         term.resume()
@@ -132,6 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             return !self.vpn.sessions.isEmpty || self.menuIsOpen || (self.settingsWindow?.isVisible ?? false) || CertReview.isOpen
         }
         Updater.shared.startPeriodicChecks()
+        Self.turnOnGeneralDefaults()
         // First start on a Mac FiveT was never set up on: Settings opens on General, where "Set Up
         // FiveT" is the first thing, so a new user finds the one step without looking for it. Not
         // with a debug flag (those drive the window themselves).
@@ -148,6 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let args = CommandLine.arguments
         if args.contains("--setup") { showSettings(tab: .general) }
         else if args.contains("--sso") { showSettings(tab: .sso) }
+        else if args.contains("--sharing") { showSettings(tab: .sharing) }
         else if args.contains("--settings") {
             // `--settings windscribe` (or `expressvpn`) opens the VPN tab on Windscribe (with FIVET_WINDSCRIBE_CLI=none in a test copy: its "not installed" screen).
             if args.contains("windscribe") { SettingsRouter.shared.picked[.connections] = WindscribeMax.rowID; showSettings(tab: .connections) }
@@ -167,12 +180,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }.store(in: &cancellables)
             Updater.shared.check()
         }
-        // `--dump-settings [connections|openvpn|smart|windscribe|sso|general|mcp]` renders the Settings window (title bar
+        // `--dump-settings [connections|openvpn|smart|windscribe|sso|sharing|general|mcp]` renders the Settings window (title bar
         // included) on that tab (General by default) to a PNG and quits; used to check the window
         // layout without Screen Recording permission.
         if let i = args.firstIndex(of: "--dump-settings") {
             let name = args.dropFirst(i + 1).first
-            let named: [String: SettingsTab] = ["mcp": .general, "connections": .connections, "forti": .connections, "smart": .connections, "netbird": .connections, "openvpn": .connections, "windscribe": .connections, "expressvpn": .connections, "sso": .sso]
+            let named: [String: SettingsTab] = ["mcp": .general, "connections": .connections, "forti": .connections, "smart": .connections, "netbird": .connections, "openvpn": .connections, "windscribe": .connections, "expressvpn": .connections, "sso": .sso, "sharing": .sharing]
             if name == "windscribe" { SettingsRouter.shared.picked[.connections] = WindscribeMax.rowID }   // the VPN tab with Windscribe picked
             if name == "expressvpn" { SettingsRouter.shared.picked[.connections] = WindscribeMax.expressRowID }
             if name == "smart" { SettingsRouter.shared.picked[.connections] = SmartConnect.rowID }
@@ -182,15 +195,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             if let h = ProcessInfo.processInfo.environment["FIVET_DUMP_HEIGHT"].flatMap(Double.init), let w = settingsWindow {
                 w.setContentSize(NSSize(width: w.contentLayoutRect.width, height: h))
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [self] in
-                if let w = settingsWindow, let frame = w.contentView?.superview,
+            // FIVET_DUMP_DELAY=9: later, for a state that takes a while to come up (sharing).
+            let delay = ProcessInfo.processInfo.environment["FIVET_DUMP_DELAY"].flatMap(Double.init) ?? 2
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [self] in
+                if let w = settingsWindow?.attachedSheet ?? settingsWindow, let frame = w.contentView?.superview,
                    let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) {
                     frame.cacheDisplay(in: frame.bounds, to: rep)
-                    let path = NSTemporaryDirectory() + "fivet-settings.png"
+                    let path = ProcessInfo.processInfo.environment["FIVET_DUMP_FILE"] ?? NSTemporaryDirectory() + "fivet-settings.png"   // own file: copies can run side by side
                     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
                     Log.shared.write("settings window dump → \(path)")
                 }
-                NSApp.terminate(nil)
+                settingsWindow?.attachedSheet?.preventsApplicationTerminationWhenModal = false; NSApp.terminate(nil)
             }
         }
         // `--measure-settings` opens Settings, closes it again, logs the memory footprint at the start, with
@@ -246,8 +261,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         // the main thread did not answer: that is how long the window (and the tab animation) froze.
         if args.contains("--time-tabs") {
             showSettings(tab: .connections)
-            let order: [SettingsTab] = [.general, .sso, .connections, .general, .sso, .connections,
-                                        .general, .sso, .connections]
+            let order: [SettingsTab] = [.general, .sso, .sharing, .connections, .general, .sso, .sharing, .connections,
+                                        .general, .sso, .sharing, .connections]
             let lock = NSLock()
             var worst = 0.0
             Thread.detachNewThread {
@@ -278,6 +293,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { step(0, []) }
+        }
+        // `--time-ping` runs Test Ping on the first subscription with its page open, and logs how long the main thread
+        // did not answer (the window was frozen): the longest time, and the sum of everything over 16 ms (one frame).
+        if args.contains("--time-ping"), let c = ConnectionStore.shared.connections.first(where: \.isSubscription) {
+            SettingsRouter.shared.picked[.connections] = c.id
+            showSettings(tab: .connections)
+            let lock = NSLock()
+            var worst = 0.0, frozen = 0.0
+            Thread.detachNewThread {
+                while true {
+                    let sent = CACurrentMediaTime()
+                    let answered = DispatchSemaphore(value: 0)
+                    DispatchQueue.main.async { answered.signal() }
+                    answered.wait()
+                    let wait = CACurrentMediaTime() - sent
+                    lock.lock(); worst = max(worst, wait); if wait > 0.016 { frozen += wait }; lock.unlock()
+                    usleep(2000)
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                lock.lock(); worst = 0; frozen = 0; lock.unlock()
+                let start = CACurrentMediaTime(), cpu = clock()
+                SubscriptionTests.shared.ping(c.id)
+                Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+                    guard CACurrentMediaTime() - start > 1, !SubscriptionTests.shared.state(c.id).pinging else { return }
+                    lock.lock(); let w = worst, f = frozen; lock.unlock()
+                    Log.shared.write(String(format: "ping timing: %d servers, %d answers in %.1f s; window frozen %d ms in all, %d ms at the longest; CPU %.1f s", c.v2rayServers.count,
+                                            SubscriptionTests.shared.state(c.id).pings.count, CACurrentMediaTime() - start, Int(f * 1000), Int(w * 1000), Double(clock() - cpu) / Double(CLOCKS_PER_SEC)))
+                    NSApp.terminate(nil)
+                }
+            }
         }
         // `--dump-menu` writes the menu-bar menu's lines to the log ("--" a separator, "## " a
         // section title, "(off)" a greyed-out line, "[icon]" a line with a picture) and quits: the menu's layout without a screenshot.
@@ -357,11 +403,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func applicationWillTerminate(_ notification: Notification) {
         MCPServer.shared.stop()   // removes the socket file so a bridge never waits on a dead app
         vpn.shutdownCleanup()     // never leave /etc/resolver files behind
+        VPNManager.restoreNetBirdDNS()   // NetBird runs on without FiveT's smart DNS
         Updater.shared.installAtQuit()
         store.flush()             // a settings change from the last half second
         SSOStore.shared.flush()
         MainActor.assumeIsolated { WindscribeMax.all.forEach { $0.stopForQuit() } }   // never leave a built-in VPN on a scan's test route
-        MainActor.assumeIsolated { SmartConnect.shared.stopForQuit() }
+        MainActor.assumeIsolated { SmartConnect.shared.stopForQuit(); SharedVPN.shared.stopForQuit(); SmartLearner.shared.save(); DataUseStore.shared.save() }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -385,55 +432,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     // MARK: Menu bar icon
 
-    /// The SF Symbol rendered into a plain template image. Handed a symbol image directly,
-    /// macOS 26's status-bar button lays it out on the symbol's font metrics (a 10.5-pt
-    /// alignment rect at this size) and clips the glyph to that rect on a 1x display, so the
-    /// top and bottom of the shield were cut off on external monitors. A bitmap-backed image
-    /// is laid out on its full 17×18 size on every screen; it still draws at 2x on Retina.
-    private func symbol(_ name: String) -> NSImage? {
-        // The not-connected shield is an outline: at medium weight its hairline stroke is hard
-        // to see in the menu bar, so outline shapes get a heavier stroke than the filled ones.
-        let outline = name == "shield" || name == "shield.lefthalf.filled"
-        let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: outline ? .heavy : .medium)
-        guard let src = NSImage(systemSymbolName: name, accessibilityDescription: "FiveT")?
-            .withSymbolConfiguration(cfg) else { return nil }
-        let img = NSImage(size: src.size, flipped: false) { rect in
-            src.draw(in: rect)
-            return true
-        }
-        img.isTemplate = true
-        img.accessibilityDescription = "FiveT"
-        return img
-    }
-
-    /// A solid shield with a magnifying glass cut out of it: the icon while Windscribe scans. Cut out
-    /// (not drawn over), so it stays a template image that follows the menu bar's colours. It sits on the
-    /// 17 × 20 pt canvas of the "off" icon (shield.slash.fill) at the same height. The off icon looks bigger than
-    /// its 12.1 × 14.6 pt shield, because its slash reaches out to 14.9 × 14.9 pt, so this shield is drawn
-    /// 6% larger than a plain one (15 pt symbols, measured through `symbol()`): about 13 × 15.4 pt. It is
-    /// a larger symbol, not a scaled picture: scaling blurred its edges.
-    private func scanningSymbol() -> NSImage? {
-        let k: CGFloat = 1.06
-        guard let reference = NSImage(systemSymbolName: "shield.slash.fill", accessibilityDescription: nil)?
-                  .withSymbolConfiguration(.init(pointSize: 15, weight: .medium)),
-              let shield = NSImage(systemSymbolName: "shield.fill", accessibilityDescription: "FiveT")?
-                  .withSymbolConfiguration(.init(pointSize: 15 * k, weight: .medium)),
-              let glass = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
-                  .withSymbolConfiguration(.init(pointSize: 8 * k, weight: .heavy)) else { return nil }
-        let centre = CGPoint(x: 8.81, y: 9.56 + 0.47 * k)   // the shield's own box is a little off-centre from its ink
-        let img = NSImage(size: reference.size, flipped: false) { _ in
-            shield.draw(in: NSRect(x: centre.x - shield.size.width / 2, y: centre.y - shield.size.height / 2,
-                                   width: shield.size.width, height: shield.size.height))
-            let g = glass.size
-            glass.draw(in: NSRect(x: centre.x - g.width / 2, y: centre.y - g.height / 2, width: g.width, height: g.height),
-                       from: .zero, operation: .destinationOut, fraction: 1)
-            return true
-        }
-        img.isTemplate = true
-        img.accessibilityDescription = "FiveT"
-        return img
-    }
-
     private func refreshIcon() {
         guard let button = statusItem?.button else { return }
         let scanning = MainActor.assumeIsolated { WindscribeMax.scanActive }
@@ -454,7 +452,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         var tip = "FiveT — not connected"
 
         if scanning {
-            button.image = scanningSymbol() ?? symbol("shield.fill")
+            button.image = MenuBarIcon.scanning.image(store.menuBarIcon)
             tip = "FiveT — \(MainActor.assumeIsolated { WindscribeMax.all.first(where: \.scanning)?.backend.title } ?? "a built-in VPN") is scanning for routes that work"
         } else if busy != nil || built != nil {
             // One tunnel changing state animates the icon even while another is up. A running
@@ -475,21 +473,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }
             if store.showNameInMenuBar && !up.isEmpty { title = " " + up.joined(separator: " + ") }
         } else if !up.isEmpty {
-            button.image = symbol("checkmark.shield.fill")
+            button.image = MenuBarIcon.connected.image(store.menuBarIcon)
             let names = up.joined(separator: " + ")
             tip = "FiveT — connected to \(names)"
             if store.showNameInMenuBar { title = " " + names }
         } else if let offline {
-            button.image = symbol("shield.lefthalf.filled")
+            button.image = MenuBarIcon.half.image(store.menuBarIcon)
             tip = offline.waitingForNetwork ? "FiveT — \(offline.connectionName ?? "VPN"): waiting for the network to reconnect"
                                             : "FiveT — \(offline.connectionName ?? "VPN"): \(offline.detail ?? "waiting to reconnect")"
         } else if let err = vpn.lastError {
-            button.image = symbol("exclamationmark.shield.fill")
+            button.image = MenuBarIcon.error.image(store.menuBarIcon)
             button.contentTintColor = .systemRed
             tip = "FiveT — \(err)"
         } else {
-            // Off is a solid shield with a slash: a filled shape reads at menu bar size, an outline does not.
-            button.image = symbol("shield.slash.fill")
+            button.image = MenuBarIcon.off.image(store.menuBarIcon)
         }
         button.title = title
         button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
@@ -505,15 +502,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 return (m.backend.title, m.busy == "Disconnecting…")
             }
             let nb = NetBird.shared
-            if nb.animates || nb.state?.connecting == true { return ("NetBird", nb.busy == "Disconnecting…") }
+            if nb.animates || MenuBarIcon.moves(connectingSince: nb.connectingSince, now: ProcessInfo.processInfo.systemUptime) { return ("NetBird", nb.busy == "Disconnecting…") }
             return nil
         }
     }
 
     private func tickAnimation() {
-        let frames = ["shield", "shield.lefthalf.filled", "shield.fill", "shield.lefthalf.filled"]
-        statusItem.button?.image = symbol(frames[animFrame % frames.count])
+        let frames: [MenuBarIcon] = [.off, .half, .almost, .connected]
+        statusItem.button?.image = frames[animFrame % frames.count].image(store.menuBarIcon)
         animFrame += 1
+        animTicks += 1
+        if animFrame % 20 == 0 { refreshIcon() }   // nothing else tells it that a NetBird connecting by itself has had its time
     }
 
     // MARK: Menu
@@ -548,7 +547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     /// A small template SF Symbol for a menu line, drawn in the menu's text colour.
-    /// Bitmap-backed, like the menu bar icon (see `symbol()`): handed a symbol image directly, the menu did not
+    /// Bitmap-backed, like the menu bar icon (see `MenuBarIcon`): handed a symbol image directly, the menu did not
     /// draw the lightning bolt of Smart Connect on the developer's Mac, while the bitmap dots of the VPN lines show.
     private func menuSymbol(_ name: String) -> NSImage? {
         let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
@@ -607,7 +606,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return item
     }
 
-    /// A section title in the menu ("Forti", "My VPNs", "Built in"): macOS 14's small grey heading, or on
+    /// A section title in the menu ("Company", "My VPNs", "Built in"): macOS 14's small grey heading, or on
     /// macOS 13 a greyed-out line.
     private func sectionHeader(_ title: String) -> NSMenuItem {
         if #available(macOS 14, *) { return .sectionHeader(title: title) }
@@ -698,7 +697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let forti = conns.filter { !$0.isOtherVPN }
         let openvpn = conns.filter(\.isOtherVPN)   // OpenVPN and V2Ray
         let ext = sessions.first(where: { $0.connectionID == nil })   // an openfortivpn started outside FiveT
-        if (!openvpn.isEmpty || !builtIn.isEmpty) && (!forti.isEmpty || ext != nil) { menu.addItem(sectionHeader("Forti")) }
+        if (!openvpn.isEmpty || !builtIn.isEmpty) && (!forti.isEmpty || ext != nil) { menu.addItem(sectionHeader("Company")) }
         forti.forEach { menu.addItem(connectionItem($0)) }
         if let ext {
             let item = NSMenuItem(title: "Stop: \(ext.connectionName ?? "openfortivpn session")", action: #selector(disconnectAll), keyEquivalent: "")
@@ -716,20 +715,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             if !conns.isEmpty || ext != nil { menu.addItem(.separator()) }
             menu.addItem(sectionHeader("Built in"))
             builtIn.forEach { menu.addItem($0) }
-        }
-
-        if ConnectionStore.shared.appsOnly, !ConnectionStore.shared.vpnApps.isEmpty {
-            menu.addItem(.separator())
-            menu.addItem(sectionHeader("Open with VPN"))
-            for path in ConnectionStore.shared.vpnApps {
-                let i = NSMenuItem(title: URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent,
-                                   action: #selector(openAppThroughVPN(_:)), keyEquivalent: "")
-                i.target = self
-                i.representedObject = path
-                i.isEnabled = vpn.appProxyReady
-                decorate(i, NSWorkspace.shared.icon(forFile: path).resized(to: NSSize(width: 16, height: 16)))
-                menu.addItem(i)
-            }
         }
 
         menu.addItem(.separator())
@@ -779,6 +764,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             menu.addItem(.separator())
         }
 
+        // A beta (four-part version, only on the maintainer's Mac) says so, so it is never mistaken for a release.
+        if Diag.isBeta(Updater.currentVersion) {
+            let beta = NSMenuItem(title: "Beta \(Updater.currentVersion) — detailed logging on", action: nil, keyEquivalent: "")
+            beta.isEnabled = false
+            menu.addItem(beta)
+        }
         // Settings and Quit share the last section, plain text, no icons.
         // Its own action, like the error line: with openSettings macOS draws its Settings gear in front of it.
         let settings = NSMenuItem(title: "Settings", action: #selector(openSettingsFromMenu), keyEquivalent: "")
@@ -847,15 +838,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         decorate(item, menuSymbol("bolt.fill"), keepOpen: true)
     }
 
+    /// User decision 2026-12-17: the first switches of Settings → General (start at login, the name in the
+    /// menu bar) are on for every user. Done once per Mac, also for users who had them off; a switch
+    /// turned off after that stays off. Only for the installed copy: a test copy must not become a login item.
+    static func turnOnGeneralDefaults() {
+        let key = "generalDefaultsOn1", d = UserDefaults.standard
+        guard !d.bool(forKey: key), Bundle.main.bundlePath.hasPrefix("/Applications/") else { return }
+        d.set(true, forKey: key)
+        let st = ConnectionStore.shared
+        if !st.showNameInMenuBar { st.showNameInMenuBar = true }
+        if SMAppService.mainApp.status != .enabled {
+            do { try SMAppService.mainApp.register(); Log.shared.write("Start at login: turned on") }
+            catch { Log.shared.write("Start at login: could not turn on: \(error.localizedDescription)", level: .error) }
+        }
+    }
+
     /// "Smart Connect", or while a run goes on, what it is doing (a click then stops it).
     private func smartConnectTitle() -> String {
-        MainActor.assumeIsolated { SmartConnect.shared.running ? "Stop Smart Connect — \(SmartConnect.shared.step)" : "Smart Connect" }
+        MainActor.assumeIsolated {
+            let sc = SmartConnect.shared
+            return sc.running ? "Stop Smart Connect — \(sc.step)" : sc.retryPending ? "Stop Smart Connect — trying again soon" : "Smart Connect"
+        }
     }
 
     @objc private func smartConnect() {
         MainActor.assumeIsolated {
             let smart = SmartConnect.shared
-            if smart.running { smart.stop() } else { smart.start() }
+            if smart.running || smart.retryPending { smart.stop() } else { smart.start() }
         }
     }
 
@@ -869,21 +878,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         // nothing for a tunnel already starting, so a second click during the password prompt does
         // not undo the first, and it uses the connection as it is by then.
         if let st = vpn.status(for: id), st.phase == .connected || st.phase == .connecting {
-            vpn.toggle(c)
+            vpn.toggle(c, byUser: true, hurry: true)
         } else {
             whenSetUp { [vpn, store] in if let c = store.connection(id: id) { vpn.connect(c, byUser: true) } }
-        }
-    }
-
-    @objc private func openAppThroughVPN(_ sender: NSMenuItem) {
-        guard let path = sender.representedObject as? String else { return }
-        // After the menu has closed: an alert opened from inside a menu action blocks the menu's tracking.
-        DispatchQueue.main.async {
-            guard let problem = VPNManager.shared.openThroughVPN(path) else { return }
-            let a = NSAlert()
-            a.messageText = "Could not open the app through the VPN"
-            a.informativeText = problem
-            a.runModal()
         }
     }
 
@@ -1006,7 +1003,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         alert.messageText = "The last \(failed) logins to \(c.name)'s gateway failed"
         var info = "One more failed login and the gateway (\(c.endpoint.host)) bans this network's internet address for a few hours: "
             + "nobody on this network can connect to it then, on any computer. "
-            + "Check the password and the one-time code in Settings → \(c.isOpenVPN ? "VPN" : "Forti") first."
+            + "Check the password and the one-time code in Settings → Connections first."
         if sharing.count > 1 {
             info += "\n\n\(sharing.joined(separator: ", ")) all log in to this gateway: a wrong password or code in any of them counts."
         }
@@ -1086,9 +1083,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
+    /// Settings came into view or went out of it (hidden, minimized, covered): its countdowns run only in view.
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let w = notification.object as? NSWindow, w === settingsWindow else { return }
+        let seen = w.occlusionState.contains(.visible)
+        if SettingsRouter.shared.onScreen != seen { SettingsRouter.shared.onScreen = seen }
+    }
+
+    private var perfTimer: DispatchSourceTimer?
+    /// Once an hour into the diag log: FiveT's CPU seconds since launch and its memory now and at its peak. The beta
+    /// review turns these into CPU seconds per hour, so a change that makes FiveT busier shows up (2026-12-22 pass).
+    /// `settings`: whether the Settings window was open, on which tab and in sight (report #15 was a hidden one).
+    private func startPerfReadings() {
+        guard Diag.enabled else { return }
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + 3600, repeating: 3600, leeway: .seconds(300))
+        t.setEventHandler { [weak self] in
+            let router = SettingsRouter.shared
+            let settings = self?.settingsWindow == nil ? "closed" : "\(router.tab)" + (router.onScreen ? "" : ", out of sight")
+            var u = rusage()
+            getrusage(RUSAGE_SELF, &u)
+            let cpu = Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1_000_000
+            // `iconSeconds`: how long the menu bar icon moved since the last reading; `netbird`: its own word (report 40).
+            let moved = Double(self?.animTicks ?? 0) * 0.35
+            self?.animTicks = 0
+            Diag.event("perf", ["iconSeconds": moved.rounded(), "netbird": MainActor.assumeIsolated { NetBird.shared.state?.daemon ?? "" },
+                                "cpuSeconds": (cpu * 10).rounded() / 10, "footprintMB": Self.footprintMB().rounded(),
+                                "peakMB": Self.footprintMB(peak: true).rounded(), "settings": settings])
+        }
+        t.resume()
+        perfTimer = t
+    }
+
     /// This process's physical memory footprint in MB (what Activity Monitor's Memory column and
-    /// `footprint` report, unlike `ps` RSS, which counts shared system libraries).
-    private static func footprintMB() -> Double {
+    /// `footprint` report, unlike `ps` RSS, which counts shared system libraries); `peak`: the highest since launch.
+    private static func footprintMB(peak: Bool = false) -> Double {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &info) {
@@ -1096,7 +1125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
             }
         }
-        return result == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : 0
+        return result == KERN_SUCCESS ? Double(peak ? UInt64(info.ledger_phys_footprint_peak) : info.phys_footprint) / 1_048_576 : 0
     }
 
     private func showSettings(tab: SettingsTab) {
@@ -1112,6 +1141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             w.center()
             w.setFrameAutosaveName("fivet.settings")   // where and how big the user left it
             settingsWindow = w
+            SettingsRouter.shared.onScreen = true   // the last window may have closed out of sight
             // A menu bar app spends nearly all its time with Settings closed, and four live SwiftUI forms
             // that nobody looks at still re-render on every VPN status change (about 0.5 s of CPU per
             // connect and disconnect) and hold about 5-6 MB. Closing the window lets them go; the next

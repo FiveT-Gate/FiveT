@@ -35,6 +35,24 @@ struct SmartGoal: Equatable {
     }
 
     var isGeneral: Bool { name == "general" }
+    /// Where every speed test stops unless its caller says otherwise, so new test code is economical by itself.
+    /// ./build.sh checks it and each goal's total (Tools/traffic-gate.py).
+    static let testCap = 4_000_000
+    /// The most one stream of one speed test may move. The general goal: `testCap`, which on a real 20 Mbit/s tunnel scored
+    /// within 1 point of 45 of the 25 MB it replaced (2026-12-23). A goal: what its top speed moves in the time, as a
+    /// faster line scores no more.
+    func testBytes(up: Bool) -> Int {
+        if isGeneral { return Self.testCap }
+        let all = (up ? topUp : topDown) * Double(seconds) / 8 * 1_000_000
+        return min(25_000_000, max(1_000_000, Int(all / Double(max(1, streams)))))
+    }
+    /// The most this goal's tests move through one VPN, in bytes: keep it in step with SmartConnect.deepen.
+    var worstBytes: Int {
+        if isGeneral { return testBytes(up: false) }
+        let down = testBytes(up: false) * max(1, streams)
+        return (w.bloat > 0 ? WindscribeCLI.loadBytes : 0) + (w.sustained > 0 ? 3 * down : w.down > 0 ? down : 0)
+            + (w.up > 0 ? testBytes(up: true) * max(1, streams) : 0)
+    }
     var wantsSeries: Bool { w.rtt + w.jitter + w.loss + w.bloat > 0 }
 
     private static let aiRefused: Set<String> = ["IR", "CN", "RU", "BY", "KP", "CU", "SY"]

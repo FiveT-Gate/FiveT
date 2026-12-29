@@ -85,6 +85,8 @@ final class Log {
     /// Keeps the log under ~2 MB while the app runs for weeks: the full file becomes
     /// fivet.log.1 (replacing the previous one) and a fresh fivet.log is started.
     private func rotate() {
+        // How fast the log fills (each rotation is maxBytes written): the beta review turns this into MB a day.
+        if self === Log.shared { Diag.event("log.rotate", ["bytes": Self.maxBytes]) }
         try? handle?.close()
         let previous = fileURL.appendingPathExtension("1")
         try? FileManager.default.removeItem(at: previous)

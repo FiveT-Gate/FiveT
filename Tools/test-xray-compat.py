@@ -1,6 +1,7 @@
 """Does the new Xray accept every config shape FiveT's V2RayConfig.forLaunch writes?
 Builds FiveT's TUN config around one dummy outbound per protocol and transport (dummy IDs and keys, no real
-server) and runs `xray run -test` with the old and the new binary. Prints any difference; exits 1 if the new one rejects a shape the old one accepted.
+server) and runs `xray run -test` with the old and the new binary. Prints any difference; exits 1 if the new one rejects
+any shape but the ones in REMOVED (give the same binary twice to test one Xray alone).
 Usage: python3 -I Tools/test-xray-compat.py <old xray> <new xray> <dir holding geoip-lite.dat>"""
 import base64
 import copy
@@ -48,7 +49,7 @@ VARIANTS = {
                               "streamSettings": {"network": "tcp", "tcpSettings": {"header": {"type": "http", "request": {"path": ["/"], "headers": {"Host": ["a.example.com"]}}}}}},
     "vmess kcp": {"protocol": "vmess", "settings": {"vnext": [dict(SRV, users=[{"id": UUID, "security": "auto"}])]},
                   "streamSettings": {"network": "kcp", "kcpSettings": {"header": {"type": "wechat-video"}, "seed": "abc"}}},
-    "vless tls pinned": vless({"network": "tcp", "security": "tls", "tlsSettings": tls(pinnedPeerCertificateChainSha256=[base64.b64encode(bytes(32)).decode()])}),
+    "vless tls pinned": vless({"network": "tcp", "security": "tls", "tlsSettings": tls(pinnedPeerCertSha256="ab" * 32)}),
     "vless reality mldsa65Verify": vless({"network": "tcp", "security": "reality", "realitySettings": dict(REALITY)}, "xtls-rprx-vision"),
     "vmess ws tls": {"protocol": "vmess", "settings": {"vnext": [dict(SRV, users=[{"id": UUID, "alterId": 0, "security": "auto"}])]},
                       "streamSettings": {"network": "ws", "wsSettings": HOSTPATH, "security": "tls", "tlsSettings": tls()}},
@@ -71,8 +72,20 @@ VARIANTS = {
 }
 
 
+# Shapes Xray itself dropped (the h2 transport became xhttp): refused by every version since, so no regression.
+REMOVED = {"vless tls http (h2)"}
+
+
+def flattened(out):
+    """Mirrors V2RayConfig.flattened, which FiveT applies at launch: patterniha's Xray refuses "vnext"/"servers" lists."""
+    flat = dict(out["settings"])
+    server = dict((flat.pop("vnext", None) or flat.pop("servers", None) or [{}])[0])
+    user = (server.pop("users", None) or [{}])[0]
+    return dict(out, settings={**flat, **server, **user})
+
+
 def config(proxy, iran_direct, names):
-    proxy = copy.deepcopy(proxy)
+    proxy = flattened(copy.deepcopy(proxy))
     proxy["tag"] = "proxy"
     rules = [
         {"inboundTag": ["tun"], "network": "udp", "port": "53", "outboundTag": "dns-out"},
@@ -84,8 +97,8 @@ def config(proxy, iran_direct, names):
     if iran_direct:
         rules.append({"domain": ["domain:ir"], "outboundTag": "direct"})
         rules.append({"ip": ["ext:geoip-lite.dat:ir"], "outboundTag": "direct"})
-        servers.append({"address": "192.168.1.1", "domains": ["domain:ir"], "skipFallback": True})
-    servers += ["tcp://1.1.1.1", "tcp://8.8.8.8"]
+        servers.append({"address": "192.168.1.1", "domains": ["domain:ir"], "skipFallback": True, "timeoutMs": 2500})
+    servers += [{"address": a, "timeoutMs": 4000} for a in ("tcp://8.8.8.8", "tcp://1.1.1.1")]   # mirrors V2RayConfig.remoteDNS
     if iran_direct:
         servers.append({"address": "192.168.1.1", "expectIPs": ["ext:geoip-lite.dat:ir"]})
     dns = {"tag": "dns-internal", "queryStrategy": "UseIPv4", "servers": servers}
@@ -100,7 +113,8 @@ def config(proxy, iran_direct, names):
                                    "autoOutboundsInterface": "auto"},
                       "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True}}],
         "outbounds": [proxy, {"protocol": "freedom", "tag": "direct"}, {"protocol": "blackhole", "tag": "block"},
-                      {"protocol": "dns", "tag": "dns-out", "settings": {"rules": [{"action": "hijack", "qType": "1,28"}, {"action": "return", "rCode": 0}]}}],
+                      {"protocol": "dns", "tag": "dns-out", "settings": {"userLevel": 53, "rules": [{"action": "hijack", "qType": "1,28"}, {"action": "return", "rCode": 0}]}}],
+        "policy": {"levels": {"53": {"connIdle": 10}}},
         "dns": dns,
         "routing": {"domainStrategy": "AsIs", "rules": rules},
     }
@@ -117,6 +131,7 @@ def run(binary, path):
 
 worse = 0
 regressed = 0
+refused = 0
 with tempfile.TemporaryDirectory() as d:
     for name, outbound in VARIANTS.items():
         for iran, names in ((True, True), (False, False)):
@@ -130,6 +145,8 @@ with tempfile.TemporaryDirectory() as d:
                 worse += 1
             if ro == 0 and rn != 0:
                 regressed += 1
+            if rn != 0 and name not in REMOVED:
+                refused += 1
             if tag == "DIFFERENT" or rn != 0 or (iran and names):
                 print("%-30s ir=%d host=%d  old rc=%d  new rc=%d  %s  (warnings: %d)" % (name, iran, names, ro, rn, tag, len(nn)))
                 if (tag == "DIFFERENT" or rn != 0) and iran:
@@ -138,5 +155,5 @@ with tempfile.TemporaryDirectory() as d:
                     if tag == "DIFFERENT":
                         for l in no[-1:]:
                             print("     old:", l[-330:])
-print("variants x modes:", len(VARIANTS) * 2, "| problems:", worse, "| accepted by the old Xray but rejected by the new:", regressed)
-sys.exit(1 if regressed else 0)
+print("variants x modes:", len(VARIANTS) * 2, "| problems:", worse, "| accepted by the old Xray but rejected by the new:", regressed, "| links FiveT supports that the new one refuses:", refused)
+sys.exit(1 if regressed or refused else 0)

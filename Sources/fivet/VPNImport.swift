@@ -15,6 +15,9 @@ enum VPNImport {
         var message: String { lines.isEmpty ? "Nothing to import." : lines.joined(separator: "\n\n") }
     }
 
+    /// An import that added nothing, for the beta's log. The reason and the host only: an address carries the account's token.
+    private static func failed(_ reason: String, host: String? = nil) { Diag.event("import.failed", ["host": host ?? "", "reason": reason]) }
+
     // MARK: V2Ray
 
     /// The configs as new connections; one already here (the same server, ID and transport) is skipped.
@@ -54,8 +57,10 @@ enum VPNImport {
         var out = addV2Ray(parsed.configs, from: source)
         out.lines += parsed.problems.prefix(5).map { "Skipped \($0)" }
         if parsed.problems.count > 5 { out.lines.append("…and \(parsed.problems.count - 5) more that could not be read.") }
+        if parsed.configs.isEmpty && parsed.subscriptions.isEmpty && !parsed.problems.isEmpty { failed("none of \(parsed.problems.count) links or configs could be read") }
         for url in parsed.subscriptions { out.merge(await addSubscription(url)) }
         if parsed.configs.isEmpty && parsed.problems.isEmpty && parsed.subscriptions.isEmpty {
+            failed("no link, config or subscription address in the text")
             out.lines.append("No WireGuard config, V2Ray links (vless://, vmess://, trojan://, ss://, hysteria2://, wireguard://), Outline keys (ss://, ssconf://) or subscription address found.")
         }
         return out
@@ -68,11 +73,13 @@ enum VPNImport {
         let store = ConnectionStore.shared
         if let same = store.connections.first(where: { $0.isSubscription && $0.v2raySubscription == url.absoluteString }) {
             var out = await updateSubscription(id: same.id)
+            if let line = out.lines.first, line.hasPrefix("Could not") { failed(line, host: url.host) }
             out.lines.insert("\(same.name) is already here, so it was updated.", at: 0)
             return out
         }
         do {
             let sub = try await V2RayConfig.fetchSubscription(url)
+            if sub.configs.isEmpty { failed("none of \(sub.problems.count) servers in the subscription could be read", host: url.host) }
             if sub.configs.count > 1 {
                 var first = sub.configs[0]   // the server in use until another is chosen; the row is named after the subscription
                 first.name = sub.title?.trimmed.nonEmpty ?? url.host ?? "Subscription"
@@ -90,6 +97,7 @@ enum VPNImport {
             if !sub.problems.isEmpty { out.lines.append("\(sub.problems.count) could not be read.") }
             return out
         } catch {
+            failed(error.localizedDescription, host: url.host)
             return Outcome(lines: ["Subscription \(url.host ?? url.absoluteString): \(error.localizedDescription)"])
         }
     }
@@ -167,6 +175,7 @@ enum VPNImport {
     /// The servers saved in the Outline app on this Mac.
     static func addOutline(folders: [URL]? = nil) async -> Outcome {
         do { return await addOutline(try OutlineApp.savedServers(in: folders), from: "Outline") } catch {
+            failed("Outline's saved servers could not be read")
             var out = Outcome(lines: [error.localizedDescription])
             out.needsOutlineAccess = (error as? OutlineApp.Failure)?.denied == true
             return out
@@ -199,6 +208,7 @@ enum VPNImport {
                 skipped.append("\(label): \(error.localizedDescription)")
             }
         }
+        if imps.isEmpty && !skipped.isEmpty { failed("none of \(skipped.count) Outline keys could be read") }
         var out = addV2Ray(imps, from: source)
         out.lines += skipped.prefix(5).map { "Skipped \($0)" }
         if skipped.count > 5 { out.lines.append("…and \(skipped.count - 5) more that could not be read.") }
@@ -233,6 +243,7 @@ enum VPNImport {
                 out.lines.append(line)
                 Log.shared.write("[\(c.name)] OpenVPN profile imported from \(source) (\(c.host):\(c.port))")
             } catch {
+                failed("an OpenVPN profile could not be read")
                 out.lines.append("\(url.lastPathComponent): \(error.localizedDescription)")
             }
         }
@@ -254,6 +265,7 @@ enum VPNImport {
             // whole (5 s and +600 MB on the main thread) and only then refused.
             guard (fileSize(url) ?? Int.max) < 4_000_000, let data = try? Data(contentsOf: url), data.count < 4_000_000,
                   let text = String(data: data, encoding: .utf8) else {
+                failed("a file is too big or not text")
                 out.lines.append("\(url.lastPathComponent): not a VPN config FiveT can read.")
                 continue
             }

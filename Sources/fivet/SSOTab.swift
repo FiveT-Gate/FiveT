@@ -16,7 +16,7 @@ struct SSONotice: Equatable {
 struct SSOTab: View {
     @ObservedObject private var store = SSOStore.shared
     @ObservedObject private var center = SSOCoordinator.shared
-    @ViewState private var showingAdd = false
+    @ViewState private var showingAdd = ProcessInfo.processInfo.environment["FIVET_SSO_ADD"] != nil   // test copies: a picture of the sheet
     @ViewState private var notice: SSONotice?
     @ViewState private var pendingRemoval: SSOEntry?
     @FocusState private var nameFocus: UUID?
@@ -26,7 +26,7 @@ struct SSOTab: View {
             if !store.entries.isEmpty { header }   // with no codes, the empty state alone fills the tab
             if !center.typingAllowed { SSOPermissionBanner() }
             if let notice {
-                SSONoticeBanner(notice: notice) { self.notice = nil }
+                NoticeBanner(text: notice.text) { self.notice = nil }
             }
             if store.entries.isEmpty { emptyState } else { list }
         }
@@ -78,60 +78,33 @@ struct SSOTab: View {
     // MARK: Pieces
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("2FA codes").font(.title3.weight(.semibold))
-                Text("Press a code's shortcut in any app and FiveT types its current code. Works while FiveT is running.")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 12)
+        PanelHeader(title: "2FA Codes", status: "Press a code's shortcut in any app and FiveT types the current code.") {
+            SymbolMark(symbol: "key.fill", fill: Color.green.gradient, size: 44)
+        } actions: {
             Button { showingAdd = true } label: { Label("Add Code…", systemImage: "plus") }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 14)
-        .padding(.bottom, 10)
     }
 
     private var list: some View {
-        Form {
-            Section {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 14, alignment: .top)], spacing: 14) {
                 ForEach(store.entries) { entry in
-                    SSOEntryRow(id: entry.id, nameFocus: $nameFocus, onRemove: { pendingRemoval = entry })
-                }
-            } footer: {
-                if store.entries.contains(where: { $0.shortcut.map { !$0.worksInPasswordFields } ?? false }) {
-                    Label("Shortcuts with only ⌥ or ⇧ do not work while the cursor is in a password field (macOS blocks them there). Add ⌃ or ⌘ for those.",
-                          systemImage: "exclamationmark.triangle.fill")
-                        .labelStyle(.titleAndIcon)
-                        .font(.caption).foregroundStyle(.secondary)
+                    SSOCodeCard(id: entry.id, nameFocus: $nameFocus, onRemove: { pendingRemoval = entry })
                 }
             }
+            .frame(maxWidth: formWidth)
+            .padding(20)
+            .frame(maxWidth: .infinity)
         }
-        .formStyle(.grouped)
     }
 
     private var emptyState: some View {
-        VStack(spacing: 14) {
-            Spacer(minLength: 0)
-            Image(systemName: "lock.rotation")
-                .font(.system(size: 40, weight: .light))
-                .foregroundStyle(.secondary)
-            Text("Sign in faster with your 2FA codes").font(.title3.weight(.semibold))
-            Text("Add the secret key or QR code your service gave you for two-step login. Give it a shortcut, and FiveT types the current code wherever you press it.")
-                .font(.callout).foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 440)
-            Button { showingAdd = true } label: { Label("Add Your First Code…", systemImage: "plus") }
+        EmptyPage(symbol: "key", title: "No 2FA Codes",
+                  text: "Add the secret key or QR code your service gave you for two-step login. Give it a shortcut, and FiveT types the current code wherever you press it. You can also drop a picture of the QR code here.") {
+            Button { showingAdd = true } label: { Label("Add Code…", systemImage: "plus") }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-            Text("You can also drop a picture of the QR code anywhere on this tab.")
-                .font(.callout).foregroundStyle(.secondary)
-            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: Adding
@@ -182,7 +155,7 @@ struct SSOPermissionBanner: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Allow FiveT to type your codes").font(.headline)
                 Text("macOS asks you once, under Privacy & Security → Accessibility. Until then a shortcut copies the code and you paste it yourself with ⌘V.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.subheadline).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
@@ -194,34 +167,9 @@ struct SSOPermissionBanner: View {
             }
         }
         .padding(12)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.orange.opacity(0.12)))
-        .padding(.horizontal, 20)
-        .padding(.bottom, 8)
-    }
-}
-
-/// What did not work.
-struct SSONoticeBanner: View {
-    let notice: SSONotice
-    let dismiss: () -> Void
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: "exclamationmark.circle.fill")
-                .foregroundStyle(Color.red)
-            Text(notice.text)
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            Button(action: dismiss) { Image(systemName: "xmark") }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Dismiss")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(Color.red.opacity(0.10)))
-        .padding(.horizontal, 20)
-        .padding(.bottom, 8)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.orange.opacity(0.12)))
+        .frame(maxWidth: formWidth)
+        .padding(.horizontal, 20).padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 import SystemConfiguration
 
-/// Smart DNS for Forti connections with "Use Forti only for company networks" on.
+/// Smart DNS for Forti connections, which carry only the company's networks.
 ///
 /// pppd makes the company's DNS answer every name on the Mac. That breaks the internet (one company DNS filters
 /// YouTube, another sends AI sites to a company proxy), but only the company's DNS knows its internal names, and
@@ -32,7 +32,7 @@ final class SmartDNS {
     /// shortcut: a fixed list of the services company DNS servers are known to proxy; make it updatable if more appear.
     static let international: [String] = [
         "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "anthropic.com", "claude.ai", "claude.com",
-        "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "youtube.com", "googlevideo.com",
+        "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com",
         "ytimg.com", "ggpht.com", "gemini.google.com", "x.ai", "grok.com", "perplexity.ai", "deepseek.com",
         "github.com", "githubusercontent.com", "githubcopilot.com", "copilot.microsoft.com", "cursor.com", "cursor.sh",
     ]
@@ -53,6 +53,9 @@ final class SmartDNS {
     /// (a user's office, 2026-12-15).
     private var inFlight = 0
     static let maxInFlight = 48
+    /// The wait for the normal DNS. With a V2Ray VPN up that is Xray, which may first wait `iranianDNSWait` for the local
+    /// DNS (an Iranian name) and then ask through the VPN: at 2 s such a name came back as a server failure.
+    static let normalTimeout = 4.5
 
     /// Runs `work` on its own thread; false (nothing run) when `maxInFlight` are busy: the client asks again.
     func serve(_ work: @escaping () -> Void) -> Bool {
@@ -241,14 +244,76 @@ final class SmartDNS {
         var normalReply: Data?
         let group = DispatchGroup()
         group.enter()
-        Thread.detachNewThread {   // not GCD's pool: see `inFlight`
-            for server in normal { if let r = Self.ask(server, query, timeout: 2, tcp: tcp) { normalReply = r; break } }
+        Thread.detachNewThread { [self] in   // not GCD's pool: see `inFlight`
+            for server in normal { if let r = Self.ask(server, query, timeout: Self.normalTimeout, tcp: tcp) { normalReply = r; break } }
+            // The normal DNS can be a company's too: an OpenVPN into the company names the same server.
+            if let r = normalReply, Self.vpnIsPrimary(), Self.isProxyAnswer(name, r) {
+                let found = Self.first(Self.publicDNS, query, timeout: 2, tcp: tcp)
+                normalReply = Self.pastProxy(name, r) { found }
+                if normalReply == r { note("smartdns.proxy.stuck", name, why: Self.stuckReason(found)) } else { note("smartdns.proxy", name) }
+            }
             group.leave()
+        }
+        // A name on NetBird's own list: NetBird's answer as before; the normal DNS's only when NetBird's DNS does not
+        // answer (2026-12-21: youtu.be failed for a minute after FiveT restarted, NetBird's DNS silent, the VPN fine).
+        if !Self.isInternational(name), let nb = comps.first(where: { $0.name == "NetBird" }), isNetBirdMatch(name) {
+            if let r = Self.first(nb.servers, query, timeout: 1.5, tcp: tcp), r.count >= 4, ![2, 5].contains(r[3] & 0x0F) {
+                record(name, company: true); return r
+            }
+            note("smartdns.fallback", name)
         }
         if let c = decide(name, comps), let r = Self.first(c.servers, query, timeout: 1.5, tcp: tcp) { record(name, company: true); return r }
         group.wait()
         record(name, company: normalReply == nil ? nil : false)
         return normalReply
+    }
+
+    /// Asked through the VPN when the VPN's own DNS answers a public site with a company proxy.
+    static let publicDNS = ["1.1.1.1", "8.8.8.8"]
+
+    /// Whether `reply` sends a public service to a company proxy (or the filter's page): a private address for one of
+    /// the services above. Only those: the same address can be the real server of a company's own names.
+    /// 0.0.0.0 and 127.x are an ad blocker's answer and stay.
+    static func isProxyAnswer(_ name: String, _ reply: Data) -> Bool {
+        let n = "." + name.lowercased()
+        guard isInternational(name) || canaries.contains(where: { n.hasSuffix("." + $0.split(separator: ".").suffix(2).joined(separator: ".")) }) else { return false }
+        return aRecords(reply).contains { VPNManager.isPrivateOrLocal($0) && !$0.hasPrefix("0.") && !$0.hasPrefix("127.") }
+    }
+
+    /// `other`'s answer when it has a public address for `name` or says the name does not exist, else `reply` as it was.
+    /// 2026-12-27 (report 38): a company DNS gave its proxy's address for statsig.anthropic.com, a name that does not exist.
+    static func pastProxy(_ name: String, _ reply: Data, other: () -> Data?) -> Data {
+        guard let r = other() else { return reply }
+        if rcode(r) == 3 { return r }
+        let found = aRecords(r)
+        return found.isEmpty || found.contains(where: VPNManager.isPrivateOrLocal) ? reply : r
+    }
+
+    private static func rcode(_ reply: Data) -> UInt8 { reply.count >= 4 ? reply[reply.startIndex + 3] & 0x0F : 2 }
+
+    /// Why the public DNS's reply could not replace a company proxy's address (for the Diag line).
+    static func stuckReason(_ reply: Data?) -> String {
+        guard let reply else { return "no answer" }
+        if rcode(reply) != 0 { return "error \(rcode(reply))" }
+        return aRecords(reply).isEmpty ? "no address" : "private address"
+    }
+
+    private var noted: [String: (names: [String], why: [String: Int], since: Date)] = [:]   // by event, since it was last written
+    /// One Diag event of each kind per 5 minutes, with how many names it was about (and the first 5): NetBird's DNS did
+    /// not answer ("smartdns.fallback"), a company proxy's answer was replaced ("smartdns.proxy") or could not be (".stuck").
+    /// `seconds`: how long ago the first of them was, more than 300 when the Mac slept. `why`: how often each reason, if any.
+    private func note(_ event: String, _ name: String, why: String? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        noted[event, default: ([], [:], Date())].names.append(name)
+        if let why { noted[event]?.why[why, default: 0] += 1 }
+        guard noted[event]?.names.count == 1 else { return }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 300) { [self] in
+            lock.lock(); let n = noted.removeValue(forKey: event); lock.unlock()
+            guard let n else { return }
+            var fields: [String: Any] = ["count": n.names.count, "names": Array(n.names.prefix(5)), "seconds": Int(Date().timeIntervalSince(n.since))]
+            if !n.why.isEmpty { fields["why"] = n.why }
+            Diag.event(event, fields)
+        }
     }
 
     /// The company whose DNS answers `name` with an address inside its own routes, or nil. Cached a minute.
@@ -275,10 +340,37 @@ final class SmartDNS {
         return found
     }
 
-    /// True when a VPN's tunnel (utun) is the Mac's primary network: FiveT's V2Ray, Outline or OpenVPN, or another app's VPN.
+    /// The domains NetBird's own entries send to its DNS (company domains and public sites the company lists), read
+    /// again every 30 s: NetBird rewrites them now and then. Fronting changes only their server, so the list stays readable.
+    private var netbirdMatch: (domains: [String], until: Date) = ([], .distantPast)
+    func isNetBirdMatch(_ name: String) -> Bool {
+        lock.lock()
+        if netbirdMatch.until < Date() {
+            let keys = SCDynamicStoreCopyKeyList(nil, "State:/Network/Service/NetBird-Match-[0-9]+/DNS" as CFString) as? [String] ?? []
+            let domains = keys.flatMap { (SCDynamicStoreCopyValue(nil, $0 as CFString) as? [String: Any])?["SupplementalMatchDomains"] as? [String] ?? [] }
+            netbirdMatch = (domains.map { $0.lowercased() }, Date().addingTimeInterval(30))
+        }
+        let domains = netbirdMatch.domains
+        lock.unlock()
+        let n = name.lowercased()
+        return domains.contains { n == $0 || n.hasSuffix("." + $0) }
+    }
+
+    /// Whether NetBird's DNS entries (for every name, and its own domain list) point at this forwarder; nil when NetBird has none.
+    static func netbirdEntryPointsHere() -> Bool? {
+        let keys = SCDynamicStoreCopyKeyList(nil, "State:/Network/Service/NetBird-(Search|Match)-[0-9]+/DNS" as CFString) as? [String] ?? []
+        guard !keys.isEmpty else { return nil }
+        return keys.allSatisfy { k in
+            let d = SCDynamicStoreCopyValue(nil, k as CFString) as? [String: Any]
+            return (d?["ServerAddresses"] as? [String]) == ["127.0.0.1"] && (d?["ServerPort"] as? Int) == Int(port)
+        }
+    }
+
+    /// True when a VPN answers the Mac's names: its tunnel (utun) is the primary network, FiveT's or another app's, or FiveT
+    /// set a tunnel's DNS and left Wi-Fi the main network (TunnelDNS).
     static func vpnIsPrimary() -> Bool {
         let g = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString) as? [String: Any]
-        return (g?["PrimaryInterface"] as? String)?.hasPrefix("utun") == true
+        return (g?["PrimaryInterface"] as? String)?.hasPrefix("utun") == true || (g?["PrimaryService"] as? String)?.hasPrefix("app.fivet.") == true
     }
 
     static func isInternational(_ name: String) -> Bool {
@@ -310,6 +402,12 @@ final class SmartDNS {
         return nil
     }
 
+    /// The port a question leaves from; 0 = macOS picks. To the VPN's DNS (Xray) one of 32768-49151, which macOS gives to
+    /// no program by itself and which are as many as its own range, so no easier to guess. Xray's TUN knows a UDP exchange
+    /// by this port alone: from one another program had just used, 1 question in 200 got no answer (report 44; 400 of
+    /// 400 were answered from these).
+    static func sourcePort(for server: String) -> UInt16 { server == V2RayConfig.tunGateway ? .random(in: 32768...49151) : 0 }
+
     /// One UDP exchange with `server`:53.
     static func ask(_ server: String, _ packet: Data, timeout: Double, tcp: Bool = false) -> Data? {
         let s = socket(AF_INET, SOCK_DGRAM, 0)
@@ -322,6 +420,15 @@ final class SmartDNS {
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = UInt16(53).bigEndian
         guard inet_pton(AF_INET, server, &addr.sin_addr) == 1 else { return nil }
+        let port = sourcePort(for: server)
+        if port != 0 {
+            var from = sockaddr_in()
+            from.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            from.sin_family = sa_family_t(AF_INET)
+            from.sin_port = port.bigEndian
+            // Refused (the port is taken): macOS picks one when the question is sent.
+            _ = withUnsafePointer(to: &from) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        }
         let sent = packet.withUnsafeBytes { p in
             withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(s, p.baseAddress, packet.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
         }

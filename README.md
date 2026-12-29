@@ -6,14 +6,13 @@
 
 <p align="center"><b>Your VPN, one click away. Quiet, native, and out of your way.</b></p>
 
-FiveT is a small shield in the macOS menu bar and in the Windows notification area. Click a connection's name and you are connected. Click it again and you are not. No FortiClient, and nothing else to install: the VPN programs come inside the app.
+FiveT is a small icon in the macOS menu bar and in the Windows notification area. Click a connection's name and you are connected. Click it again and you are not. No FortiClient, and nothing else to install: the VPN programs come inside the app.
 
 ## What it does
 
 - **FortiGate SSL-VPN.** Fills in the one-time code for you, keeps several tunnels up at once, and checks the gateway's certificate before any password leaves your computer.
 - **OpenVPN, V2Ray, VLESS, VMess, Trojan, Hysteria2, Shadowsocks and Outline.** Paste a link or a key, or import from OpenVPN Connect or the Outline app.
 - **Kill switch.** If a full-tunnel VPN drops, nothing leaves the computer until it is back.
-- **Chosen apps only.** Send just the apps you pick (Chrome, Slack, VS Code and other Chromium or Electron apps) through a V2Ray or Outline VPN.
 - **Reconnects by itself** after sleep, a Wi-Fi change or a tunnel that quietly stopped answering, and can switch to the next VPN in your list when one stays down.
 - **Easy to automate.** Ask an AI assistant to connect (FiveT is an MCP server), run it from a shell script, or open a `fivet://connect/Office` link from Raycast, Shortcuts or a bookmark.
 - **Backup.** Export all connections and settings to a `.fivet` file and import them on another computer.

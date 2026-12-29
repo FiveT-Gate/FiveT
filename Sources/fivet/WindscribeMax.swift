@@ -297,6 +297,21 @@ final class WindscribeMax: ObservableObject {
         settings = s
     }
 
+    /// A .fivet backup's file of this service: a network this Mac has no results for takes the backup's profile. Returns how many.
+    func restoreProfiles(_ data: Data) -> Int {
+        guard let f = try? JSONDecoder().decode(File.self, from: data) else { return 0 }
+        var n = 0, onScreen = false
+        for (key, p) in f.networks ?? [:] where profiles[key]?.results.isEmpty ?? true {
+            if key == profileKey { if scanning { continue }; onScreen = true }   // a running scan's results land on this network
+            profiles[key] = p
+            n += 1
+            if p.custom == true { NetworkIdentity.shared.setName(p.name, for: key, onlyIfNew: true) }
+        }
+        if onScreen, let k = profileKey, let p = profiles[k] { load(p) }
+        if n > 0 { save() }
+        return n
+    }
+
     /// The Mac joined another network: its own profile replaces the one on screen. A new network starts with no
     /// results, and with the settings the last one had. A running scan ends first, so its results land on the network it ran on.
     func adopt(_ net: NetworkIdentity.Net) {
@@ -357,6 +372,14 @@ final class WindscribeMax: ObservableObject {
     func refresh() async {
         detect()
         guard install == .ready else { return }
+        #if !DISTRIBUTION
+        // Test copies: FIVET_FAKE_STATUS="Login: Logged in\nConnection: Disconnected" shows the pages without asking the app.
+        if let fake = ProcessInfo.processInfo.environment["FIVET_FAKE_STATUS"] {
+            status = WindscribeCLI.parseStatus(fake); asked = true
+            if countries.isEmpty { await loadCatalog() }
+            return
+        }
+        #endif
         // Asking a closed Windscribe opens its window: no news instead (Connect starts it on purpose).
         guard backend.appRunning else { if status != nil { status = nil }; return }
         let (s, text) = await backend.status()
@@ -789,7 +812,7 @@ final class WindscribeMax: ObservableObject {
         var speed: Double?
         if cfg.speedTest {
             step("Measuring download speed")
-            speed = await WindscribeCLI.downloadSpeed()
+            speed = await WindscribeCLI.downloadSpeed(maxBytes: 25_000_000)   // the scan's own setting says so
             if Task.isCancelled { return nil }
         }
         return result(.works, ping, web: web, speed: speed)

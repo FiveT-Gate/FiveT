@@ -10,17 +10,21 @@ import UniformTypeIdentifiers
 enum QRImport {
     struct Result { var accounts: [OTPAuthImport.Account]; var clipboardChange: Int? = nil }
 
-    /// An otpauth link copied as text, or a screenshot of the QR code (⌃⇧⌘4 copies one).
-    static func fromClipboard() throws -> Result {
-        let pb = NSPasteboard.general
+    enum Pasted { case text(String), picture(Result) }
+
+    /// Whatever the clipboard holds: a key or link as text, or a picture of the QR code (⌃⇧⌘4 copies one). Text that is
+    /// no key gives way to a picture: a copied image often carries its name or address as text.
+    static func paste(from pb: NSPasteboard = .general) throws -> Pasted {
         let copied = pb.changeCount
-        if let text = pb.string(forType: .string), OTPAuthImport.looksLikeLink(text) {
-            return Result(accounts: try OTPAuthImport.accounts(in: text), clipboardChange: copied)
+        let text = pb.string(forType: .string)?.trimmed ?? ""
+        if OTPAuthImport.looksLikeLink(text) || (OTPAuthImport.normalized(text)?.count ?? 0) >= 16 { return .text(text) }
+        if let image = NSImage(pasteboard: pb) {
+            return .picture(Result(accounts: try OTPAuthImport.accounts(in: image), clipboardChange: copied))
         }
-        guard let image = NSImage(pasteboard: pb) else {
-            throw OTPAuthImport.Failure(message: "The clipboard holds no picture or link. Take a screenshot of the QR code with ⌃⇧⌘4 (Control-Shift-Command-4 copies it), then try again.")
+        guard !text.isEmpty else {
+            throw OTPAuthImport.Failure(message: "There is no key, link or picture on the clipboard. Copy one first, then press Paste.")
         }
-        return Result(accounts: try OTPAuthImport.accounts(in: image), clipboardChange: copied)
+        return .text(text)
     }
 
     static func chooseFile(_ done: @escaping (Swift.Result<Result, Error>) -> Void) {
@@ -107,7 +111,7 @@ enum AccountPicker {
 
 // MARK: - The Add sheet
 
-/// Paste a secret or an otpauth:// link, or import a QR code.
+/// One Paste for everything (a screenshot of the QR code, a link or a key), and two fields.
 struct SSOAddSheet: View {
     /// accounts, the name the user typed, and the clipboard change count when it held the secret.
     let onAdd: ([OTPAuthImport.Account], String?, Int?) -> Void
@@ -117,7 +121,9 @@ struct SSOAddSheet: View {
     @ViewState private var parsed: [OTPAuthImport.Account] = []
     @ViewState private var problem: String?
     @ViewState private var pasteChange: Int?
-    @FocusState private var secretFocused: Bool
+    @ViewState private var dropping = false
+    private enum Field { case secret, name }
+    @FocusState private var focus: Field?
 
     private func parse(_ text: String) {
         let t = text.trimmed
@@ -137,10 +143,7 @@ struct SSOAddSheet: View {
             problem = "That is not a secret key. A secret key is made of the letters A–Z and the digits 2–7; spaces are fine."
             return
         }
-        guard secret.count >= 16 else {
-            problem = "That is too short for a secret key; they are usually 16 to 32 letters and digits."
-            return
-        }
+        guard secret.count >= 16 else { return }   // still being typed: Return says that it is too short
         parsed = [OTPAuthImport.Account(secret: secret, issuer: "", name: "")]
     }
 
@@ -154,8 +157,28 @@ struct SSOAddSheet: View {
         }
     }
 
+    /// ⌘V lands here too, so a screenshot can be pasted while the cursor is in the key field; in the name it stays a plain paste.
+    private func paste() {
+        if focus == .name, NSApp.currentEvent?.type == .keyDown {
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+            return
+        }
+        do {
+            switch try QRImport.paste() {
+            case .text(let text):
+                pasteChange = NSPasteboard.general.changeCount
+                secretText = text
+                parse(text)   // also when it is the same text again
+            case .picture(let result): finish(.success(result))
+            }
+        } catch { finish(.failure(error)) }
+    }
+
     private func add() {
-        guard !parsed.isEmpty else { return }
+        guard !parsed.isEmpty else {
+            if problem == nil, !secretText.trimmed.isEmpty { problem = "This key is too short." }
+            return
+        }
         // Pasted with ⌘V instead of the Paste button: the clipboard holds the secret just the same.
         let pb = NSPasteboard.general
         let stillThere = pb.string(forType: .string)?.trimmed == secretText.trimmed
@@ -164,60 +187,36 @@ struct SSOAddSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Add a 2FA code").font(.title3.weight(.semibold))
-            Text("Paste the secret key or the otpauth:// link your service showed when you set up two-step login, or import its QR code.")
-                .font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Add 2FA Code").font(.headline)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Secret key or link").font(.subheadline.weight(.medium))
+            VStack(spacing: 10) {
+                Image(systemName: "qrcode").font(.system(size: 34)).foregroundStyle(.secondary).accessibilityHidden(true)
+                Text("Drop a picture of the QR code here")
                 HStack {
-                    SecureField("Paste it here", text: $secretText)
-                        .focused($secretFocused)
-                        .onSubmit(add)
-                        .onChange(of: secretText) { text in parse(text) }
-                    Button("Paste") {
-                        let pb = NSPasteboard.general
-                        pasteChange = pb.changeCount
-                        secretText = pb.string(forType: .string) ?? ""
-                    }
-                }
-                if let first = parsed.first, parsed.count == 1, let code = TOTP.code(secret: first.secret) {
-                    TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { ctx in
-                        let now = TOTP.code(secret: first.secret, at: ctx.date) ?? code
-                        Text("Looks right. Its code now is \(String(now.prefix(3))) \(String(now.suffix(3))): check it against your authenticator app.")
-                            .font(.caption).foregroundStyle(.green)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                } else if parsed.count > 1 {
-                    Text("This link holds \(parsed.count) accounts. You choose which to add next.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Name").font(.subheadline.weight(.medium))
-                TextField(parsed.count == 1 ? SSOStore.suggestedName(for: parsed[0]) : "For example: Office", text: $name)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(add)
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Or import a QR code").font(.subheadline.weight(.medium))
-                HStack {
-                    Button("Paste Screenshot") { finish(Swift.Result { try QRImport.fromClipboard() }) }
+                    Button("Paste", action: paste).keyboardShortcut("v", modifiers: .command)
                     Button("Choose Image…") { QRImport.chooseFile(finish) }
                 }
-                Text("⌃⇧⌘4 copies a screenshot of the part of the screen you select. You can also drop the picture on the tab.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 18)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(dropping ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04)))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(dropping ? Color.accentColor : Color.secondary.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
 
-            if let problem {
-                Text(problem).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                Form {
+                    SecureField("Secret Key", text: $secretText, prompt: Text("Or paste the key or link"))
+                        .focused($focus, equals: .secret)
+                        .onSubmit(add)
+                        .onChange(of: secretText) { text in parse(text) }
+                    TextField("Name", text: $name, prompt: Text(parsed.count == 1 ? SSOStore.suggestedName(for: parsed[0]) : "Optional"))
+                        .focused($focus, equals: .name)
+                        .onSubmit(add)
+                }
+                .formStyle(.columns)
+                .textFieldStyle(.roundedBorder)
+                answer.font(.subheadline).fixedSize(horizontal: false, vertical: true)
             }
 
             HStack {
@@ -230,8 +229,27 @@ struct SSOAddSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 480)
-        // Ready to paste the moment the sheet opens.
-        .onAppear { DispatchQueue.main.async { secretFocused = true } }
+        .frame(width: 420)
+        .onDrop(of: [.fileURL, .image], isTargeted: $dropping) { QRImport.fromDrop($0, finish) }
+        .onAppear {
+            // Test copies: FIVET_SSO_ADD=<key> opens this sheet with the key in it (for pictures).
+            if let key = ProcessInfo.processInfo.environment["FIVET_SSO_ADD"] { secretText = key }
+            DispatchQueue.main.async { focus = .secret }   // ready to paste the moment the sheet opens
+        }
+    }
+
+    /// One line about what is in the field: what is wrong, or the code it makes.
+    @ViewBuilder private var answer: some View {
+        if let problem {
+            Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+        } else if parsed.count > 1 {
+            Text("This link holds \(parsed.count) accounts. You choose which to add next.").foregroundStyle(.secondary)
+        } else if let secret = parsed.first?.secret {
+            TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { ctx in
+                let now = TOTP.code(secret: secret, at: ctx.date) ?? ""
+                Label("Code now: \(String(now.prefix(3))) \(String(now.suffix(3))). It should match your authenticator app.", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            }
+        }
     }
 }

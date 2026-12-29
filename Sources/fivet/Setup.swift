@@ -65,8 +65,20 @@ enum Setup {
     /// that install removes what earlier FiveTs kept under theirs;
     /// v12 lets connections inside the Mac (127.0.0.1) through a kill switch block: they timed out, so
     /// Smart Connect's checks and the proxy of "VPN for Chosen Apps" did not work while it blocked.
-    /// v13 lets a V2Ray config use WireGuard, and refuses "script" (Xray's masks can run a Lua file it names).
-    static let resolverHelperVersion = "13"
+    /// v13 routes given addresses straight to the Wi-Fi or Ethernet router (`direct-host`): NetBird's servers, so a
+    /// V2Ray tunnel that restarts never cuts NetBird's link (the company's DNS was gone for minutes, 2026-12-18).
+    /// v14 blocks AI services' addresses on Wi-Fi and Ethernet (`ai-on`, `ai-off`): Anti Ban, so they work only through a VPN.
+    /// v15 puts FiveT's smart DNS in front of NetBird's DNS for every name (`netbird-dns front|restore`).
+    /// v16 fronts NetBird's own domain list (its Match entries) too, so a NetBird DNS gap no longer breaks those names.
+    /// v17 empties the Mac's DNS cache (`dns-flush`) when a VPN comes up: answers from the minutes without one (the
+    /// Iranian filter's address) stayed cached and kept sites blocked over the VPN for half an hour (2026-12-22).
+    /// v18 brings the ad blocker's site list (adblock.dat) along with Xray's address list, and lets a V2Ray config name it.
+    /// v19 lets a V2Ray config use WireGuard, and refuses "script" (Xray's masks can run a Lua file it names).
+    /// v20 can make a tunnel's DNS the Mac's without moving the default route off Wi-Fi or Ethernet (`dns-set-lan`): NetBird rebuilt
+    /// every link each time a VPN started or ended, and the company's DNS was gone for about 14 s more (report 30, 2026-12-28).
+    static let resolverHelperVersion = "20"
+    /// Written by `ai-on`, removed by `ai-off`: there while Anti Ban blocks (its pf enable token).
+    static let antiBanTokenFile = "/var/run/app.fivet.ai.pf"
     /// Written by `ks-on`, removed by `ks-off`: there while the kill switch blocks (its pf enable token).
     static let killSwitchTokenFile = "/var/run/app.fivet.pf"
     /// The first helper that has `refresh`: older ones are replaced through the admin prompt, once.
@@ -111,6 +123,15 @@ enum Setup {
     }
     static var bundledXrayGeoPath: String {
         Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/xray/geoip-lite.dat").path
+    }
+    /// The ad blocker's site list, next to the address list (Tools/adblock.py makes it).
+    static var bundledAdListPath: String {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/xray/adblock.dat").path
+    }
+    /// Whether the Xray about to start finds the ad blocker's list next to it. Without it Xray would refuse the whole
+    /// config and the VPN would not connect: then the VPN comes up without the ad blocker instead.
+    static func hasAdList(asUser: Bool) -> Bool {
+        FileManager.default.fileExists(atPath: asUser ? bundledAdListPath : xrayCopyDir + "/adblock.dat")
     }
 
     /// Its version, stamped into Info.plist by build.sh ("26.10.10").
@@ -206,10 +227,15 @@ enum Setup {
     #        ovpn-run [-v]             start FiveT's copy of OpenVPN; the profile comes on stdin
     #        xray-run                  start FiveT's copy of Xray (V2Ray); the config comes on stdin
     #        dns-set <tag> <utunN> <ipv4> <nameserver>...   dns-clear <tag>   a full tunnel's DNS as the Mac's
+    #        dns-set-lan <tag> <nameserver>...   the same, but Wi-Fi or Ethernet stays the main network
     #        add <domain> <nameserver>...   remove <domain>      split-DNS files in /etc/resolver
     #        ks-on [utunN] <address>...   ks-off      the kill switch: block what leaves the Mac, or stop
+    #        ai-on <address[/len]>...   ai-off   Anti Ban: block these on Wi-Fi and Ethernet (tunnels still carry them)
+    #        netbird-dns front | restore <ipv4>   NetBird's DNS for every name: FiveT's smart DNS, or NetBird's server again
     #        company-routes <pppN> <a.b.c.d/nn>...   a Forti full tunnel narrowed to these networks
+    #        direct-host add|delete <a.b.c.d>...   host routes to the Wi-Fi or Ethernet router, around any VPN
     #        dns-forward <pppN>        that Forti's DNS (pppd's) answered by FiveT's smart DNS, 127.0.0.1:\(SmartDNS.port)
+    #        dns-flush                 empty the Mac's DNS cache (a VPN came up: forget answers from before it)
     #        check                     print the version
     #        refresh <path of FiveT.app>   replace this helper and the copies of the programs with the ones in
     #                                  that app, if it is signed with FiveT's certificate and not older
@@ -226,6 +252,11 @@ enum Setup {
     STAGE_DIR="\(stageDir)"
     cmd="${1:-}"
     if [ "$cmd" = "check" ]; then echo "\(resolverHelperVersion)"; exit 0; fi
+    if [ "$cmd" = "dns-flush" ]; then
+      dscacheutil -flushcache
+      killall -HUP mDNSResponder 2>/dev/null || true
+      exit 0
+    fi
     if [ "$cmd" = "run" ]; then
       verbose=""
       case "${2:-}" in '') ;; -v) verbose="-v";; *) echo "ERROR:  invalid option for run" >&2; exit 2;; esac
@@ -367,10 +398,10 @@ enum Setup {
             walk(v[k])
           })
         } else if (typeof v === 'string') {
-          // Address and site lists Xray reads from disk: only the one FiveT ships (no apostrophes in
+          // Address and site lists Xray reads from disk: only the two FiveT ships (no apostrophes in
           // this script: the old /bin/sh would read one as a quote inside the $( ) around it).
           var r = v.replace(/^!+/, '').toLowerCase()
-          if (/^(ext|ext-ip|ext-domain|ext-site):/.test(r) ? r.split(':')[1] !== 'geoip-lite.dat' : /^(geoip|geosite):/.test(r)) no(v)
+          if (/^(ext|ext-ip|ext-domain|ext-site):/.test(r) ? ['geoip-lite.dat', 'adblock.dat'].indexOf(r.split(':')[1]) < 0 : /^(geoip|geosite):/.test(r)) no(v)
         }
       }
       walk(c)
@@ -386,7 +417,7 @@ enum Setup {
     ${verdict#OK }
     EOF
     fi
-    if [ "$cmd" = "dns-set" ] || [ "$cmd" = "dns-clear" ]; then
+    if [ "$cmd" = "dns-set" ] || [ "$cmd" = "dns-set-lan" ] || [ "$cmd" = "dns-clear" ]; then
       tag="${2:-}"
       case "$tag" in ''|*[!a-z0-9-]*) echo "invalid tag" >&2; exit 2;; esac
       key="State:/Network/Service/app.fivet.$tag"
@@ -394,18 +425,49 @@ enum Setup {
         printf 'remove %s/IPv4\nremove %s/DNS\n' "$key" "$key" | /usr/sbin/scutil
         exit 0
       fi
-      iface="${3:-}"; ip="${4:-}"
-      case "$iface" in utun[0-9]|utun[0-9][0-9]|utun[0-9][0-9][0-9]) ;; *) echo "invalid interface" >&2; exit 2;; esac
-      case "$ip" in ''|*[!0-9.]*) echo "invalid address" >&2; exit 2;; esac
-      shift 4
+      if [ "$cmd" = "dns-set-lan" ]; then
+        # The card, address and router are looked up here, so nobody can name another router. One network only: with two,
+        # macOS may prefer the other one, and then this would move the default route.
+        lan=$(/usr/sbin/netstat -rn -f inet | /usr/bin/awk '$1 == "default" && $2 ~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ && $4 ~ /^en[0-9]+$/ { n++; l = $4 " " $2 } END { if (n == 1) print l }')
+        iface="${lan% *}"; router="${lan#* }"; ip=""
+        [ -z "$lan" ] || ip=$(/usr/sbin/ipconfig getifaddr "$iface" || true)
+        case "$ip" in ''|*[!0-9.]*) echo "no single Wi-Fi or Ethernet network" >&2; exit 3;; esac
+        shift 2
+      else
+        iface="${3:-}"; ip="${4:-}"; router="$ip"
+        case "$iface" in utun[0-9]|utun[0-9][0-9]|utun[0-9][0-9][0-9]) ;; *) echo "invalid interface" >&2; exit 2;; esac
+        case "$ip" in ''|*[!0-9.]*) echo "invalid address" >&2; exit 2;; esac
+        shift 4
+      fi
       [ $# -ge 1 ] || { echo "no nameserver given" >&2; exit 2; }
       for ns in "$@"; do
         case "$ns" in ''|*[!0-9A-Fa-f.:]*) echo "invalid nameserver $ns" >&2; exit 2;; esac
       done
       # The tunnel as the primary service while it is up (what pppd does for a VPN): its DNS server
-      # answers every name, not only the local network's resolver.
+      # answers every name, not only the local network's resolver. With dns-set-lan that service names the card
+      # and router the Mac uses anyway: only the DNS changes, the default route stays where it is.
       printf 'd.init\nd.add Addresses * %s\nd.add InterfaceName %s\nd.add Router %s\nd.add OverridePrimary # 1\nset %s/IPv4\nd.init\nd.add ServerAddresses * %s\nset %s/DNS\n' \
-        "$ip" "$iface" "$ip" "$key" "$*" "$key" | /usr/sbin/scutil
+        "$ip" "$iface" "$router" "$key" "$*" "$key" | /usr/sbin/scutil
+      [ "$cmd" = "dns-set" ] || echo "$iface $ip $router"
+      exit 0
+    fi
+    if [ "$cmd" = "netbird-dns" ]; then
+      # NetBird publishes its DNS as the resolver for every name (State:/Network/Service/NetBird-Search-N/DNS), ahead of
+      # the VPN's. While the company's other link is down it answers blocked sites with the filter's page. "front" points
+      # that entry at FiveT's smart DNS (company addresses from NetBird's DNS, the rest from the normal DNS); "restore"
+      # gives it NetBird's server back. Since v16 NetBird's own domain list (its Match entries) too: smart DNS asks
+      # NetBird first for those names and the normal DNS only when NetBird does not answer. The domain lists stay NetBird's.
+      mode="${2:-}"; ns="${3:-}"
+      case "$mode" in
+        front) set -- 127.0.0.1 \(SmartDNS.port);;
+        restore) case "$ns" in ''|*[!0-9.]*) echo "invalid nameserver" >&2; exit 2;; esac; set -- "$ns" 53;;
+        *) echo "usage: netbird-dns front | restore <ipv4>" >&2; exit 2;;
+      esac
+      keys=$(printf 'list State:/Network/Service/NetBird-(Search|Match)-[0-9]+/DNS\n' | /usr/sbin/scutil | /usr/bin/awk '{print $4}')
+      [ -n "$keys" ] || { echo "ERROR:  NetBird has no DNS entry for every name" >&2; exit 3; }
+      for k in $keys; do
+        printf 'get %s\nd.add ServerAddresses * %s\nd.add ServerPort # %s\nset %s\n' "$k" "$1" "$2" "$k" | /usr/sbin/scutil
+      done
       exit 0
     fi
     if [ "$cmd" = "dns-forward" ]; then
@@ -445,6 +507,71 @@ enum Setup {
       done
       /sbin/route -q -n delete -net 0.0.0.0/1 -interface "$iface" >/dev/null 2>&1 || { echo "ERROR:  could not remove 0.0.0.0/1 from $iface" >&2; exit 3; }
       /sbin/route -q -n delete -net 128.0.0.0/1 -interface "$iface" >/dev/null 2>&1 || { echo "ERROR:  could not remove 128.0.0.0/1 from $iface" >&2; exit 3; }
+      exit 0
+    fi
+    if [ "$cmd" = "direct-host" ]; then
+      # Public IPv4 addresses sent to the router of the Wi-Fi or Ethernet (enN), whatever VPN takes the default route.
+      what="${2:-}"
+      case "$what" in add|delete) ;; *) echo "usage: direct-host add|delete <address>..." >&2; exit 2;; esac
+      shift 2
+      [ $# -ge 1 ] && [ $# -le 8 ] || { echo "give 1 to 8 addresses" >&2; exit 2; }
+      for ip in "$@"; do
+        # Exactly four decimal numbers 0-255, no leading zeros: route reads "012" as octal, which would slip past the check below.
+        ok=$(printf '%s\n' "$ip" | /usr/bin/awk -F. 'NR == 1 && NF == 4 { for (i = 1; i <= 4; i++) if ($i !~ /^(0|[1-9][0-9]?[0-9]?)$/ || $i + 0 > 255) exit; print "y" }')
+        [ "$ok" = "y" ] || { echo "invalid address $ip" >&2; exit 2; }
+        case "$ip" in 0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*|198.1[89].*|22[4-9].*|2[3-5][0-9].*) echo "not a public address $ip" >&2; exit 2;; esac
+      done
+      if [ "$what" = "delete" ]; then
+        for ip in "$@"; do /sbin/route -q -n delete -host "$ip" >/dev/null 2>&1 || true; done
+        exit 0
+      fi
+      # The router: the first default route on an Ethernet-type interface (a VPN's comes first while it is primary).
+      gw=$(/usr/sbin/netstat -rn -f inet | /usr/bin/awk '$1 == "default" && $2 ~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ && $4 ~ /^en[0-9]+$/ { print $2; exit }')
+      [ -n "$gw" ] || { echo "ERROR:  no Wi-Fi or Ethernet router" >&2; exit 3; }
+      for ip in "$@"; do
+        /sbin/route -q -n delete -host "$ip" >/dev/null 2>&1 || true
+        /sbin/route -q -n add -host "$ip" "$gw" >/dev/null 2>&1 || { echo "ERROR:  could not route $ip to $gw" >&2; exit 3; }
+      done
+      echo "$gw"
+      exit 0
+    fi
+    if [ "$cmd" = "ai-on" ] || [ "$cmd" = "ai-off" ]; then
+      # Anti Ban. AI services' addresses may not leave over Wi-Fi or Ethernet (en*), only through a VPN's
+      # tunnel, so with no VPN up they cannot be reached at all. An anchor of its own, before the kill
+      # switch's, with its own pf enable token; gone after a restart of the Mac.
+      anchor="com.apple/099.fivet.ai"
+      token="\(antiBanTokenFile)"
+      if [ "$cmd" = "ai-off" ]; then
+        /sbin/pfctl -q -a "$anchor" -F all 2>/dev/null || true
+        if [ -f "$token" ]; then
+          /sbin/pfctl -q -X "$(/usr/bin/head -c 32 "$token" | /usr/bin/tr -cd '0-9')" 2>/dev/null || true
+          /bin/rm -f "$token"
+        fi
+        exit 0
+      fi
+      shift
+      [ $# -gt 0 ] || { echo "invalid address" >&2; exit 2; }
+      # Addresses and networks only: anything else could be read as rule text.
+      for ip in "$@"; do
+        case "$ip" in
+          ''|*[!0-9A-Fa-f.:/]*|*/*/*|*/) echo "invalid address" >&2; exit 2;;
+          *:*|*.*.*.*) ;;
+          *) echo "invalid address" >&2; exit 2;;
+        esac
+      done
+      ifs=$(/sbin/ifconfig -l | /usr/bin/tr ' ' '\n' | /usr/bin/grep -E '^en[0-9]+$')
+      [ -n "$ifs" ] || { echo "ERROR:  no Wi-Fi or Ethernet port" >&2; exit 3; }
+      /sbin/pfctl -sr 2>/dev/null | /usr/bin/grep -q 'anchor "com.apple/[*]"' || {
+        echo "ERROR:  the Mac's packet filter rules have no com.apple anchor point (another program replaced them): Anti Ban cannot block" >&2; exit 5; }
+      rules=$(
+        echo "table <fivet_ai> const { $* }"
+        for i in $ifs; do echo "block return out quick on $i from any to <fivet_ai>"; done
+      )
+      printf '%s\n' "$rules" | /sbin/pfctl -q -a "$anchor" -f - 2>/dev/null || {
+        echo "ERROR:  the packet filter refused Anti Ban's rules" >&2; exit 5; }
+      [ -s "$token" ] || /sbin/pfctl -E 2>&1 | /usr/bin/sed -n 's/^Token : //p' > "$token"
+      /sbin/pfctl -a "$anchor" -sr 2>/dev/null | /usr/bin/grep -q "^block" && /sbin/pfctl -si 2>/dev/null | /usr/bin/grep -q "Status: Enabled" || {
+        echo "ERROR:  the packet filter did not take Anti Ban's rules" >&2; exit 5; }
       exit 0
     fi
     if [ "$cmd" = "ks-on" ] || [ "$cmd" = "ks-off" ]; then
@@ -559,6 +686,9 @@ enum Setup {
       clonecp "$staged/Contents/Helpers/openvpn" "$ovpn_tmp/openvpn"
       clonecp "$staged/Contents/Helpers/xray" "$xray_tmp/xray"
       /bin/cp "$staged/Contents/Resources/xray/geoip-lite.dat" "$xray_tmp/geoip-lite.dat"
+      # The ad blocker's list is not required above: a build without the ad blocker must still be able to refresh.
+      ads="$staged/Contents/Resources/xray/adblock.dat"
+      if [ -f "$ads" ] && [ ! -L "$ads" ]; then /bin/cp "$ads" "$xray_tmp/adblock.dat"; fi
       /bin/cp "$newhelper" "$hlp_tmp"
       printf '%s\n' "$newbuild" > "$stamp_tmp"
       # The quarantine flag a downloaded disk image puts on every file of FiveT.app: ditto --noqtn only
@@ -567,7 +697,7 @@ enum Setup {
       for p in "$ofv_tmp" "$ovpn_tmp" "$xray_tmp" "$hlp_tmp"; do /usr/bin/xattr -dr com.apple.quarantine "$p" 2>/dev/null || true; done
       /usr/sbin/chown -R root:wheel "$ofv_tmp" "$ovpn_tmp" "$xray_tmp" "$hlp_tmp" "$stamp_tmp"
       /bin/chmod -R 0755 "$ofv_tmp" "$ovpn_tmp"
-      /bin/chmod 0644 "$ofv_tmp/sources" "$xray_tmp/geoip-lite.dat" "$stamp_tmp"
+      /bin/chmod 0644 "$ofv_tmp/sources" "$xray_tmp"/*.dat "$stamp_tmp"
       /bin/chmod 0755 "$xray_tmp" "$xray_tmp/xray" "$hlp_tmp"
       /bin/rm -rf "$OFV_DIR" "$OVPN_DIR" "$XRAY_DIR"
       /bin/mv "$ofv_tmp" "$OFV_DIR"
@@ -625,7 +755,7 @@ enum Setup {
       remove)
         if [ -f "$f" ] && head -n 1 "$f" | grep -q "managed by FiveT"; then rm -f "$f"; fi
         ;;
-      *) echo "usage: run [-v] | ovpn-run [-v] | xray-run | stop <pid> [TERM|KILL] | stopall [TERM|KILL] | dns-set <tag> <utunN> <ipv4> <ns>... | dns-clear <tag> | ks-on [utunN] <address>... | ks-off | company-routes <pppN> <network>... | dns-forward <pppN> | add <domain> <ns>... | remove <domain> | check | refresh <app> | selftest" >&2; exit 2;;
+      *) echo "usage: run [-v] | ovpn-run [-v] | xray-run | stop <pid> [TERM|KILL] | stopall [TERM|KILL] | dns-set <tag> <utunN> <ipv4> <ns>... | dns-set-lan <tag> <ns>... | dns-clear <tag> | ks-on [utunN] <address>... | ks-off | ai-on <address[/len]>... | ai-off | netbird-dns front | restore <ipv4> | company-routes <pppN> <network>... | direct-host add|delete <address>... | dns-forward <pppN> | add <domain> <ns>... | remove <domain> | dns-flush | check | refresh <app> | selftest" >&2; exit 2;;
     esac
 
     """
@@ -641,10 +771,17 @@ enum Setup {
             let r = run("/usr/bin/sudo", ["-n", resolverHelperPath, "check"])
             // The whole script, not only its number: a helper changed without a new number (a
             // build between releases) is replaced too, never left running old rules as root.
-            if r.status == 0 && r.output.trimmed == resolverHelperVersion,
-               (try? String(contentsOfFile: resolverHelperPath, encoding: .utf8)) == resolverHelperScript { return .current }
+            if r.status == 0, helperFits(version: r.output.trimmed, sameScript: (try? String(contentsOfFile: resolverHelperPath, encoding: .utf8)) == resolverHelperScript,
+                                         testCopy: ConnectionStore.testCopy) { return .current }
         }
         return fm.fileExists(atPath: sudoersFile) || fm.fileExists(atPath: resolverHelperPath) ? .outdated : .missing
+    }
+
+    /// Whether the installed helper will do for this copy. FiveT wants exactly its own; a test copy (never a released one)
+    /// takes any that answers and can refresh itself: it runs next to the installed FiveT, which puts its own helper back at
+    /// its next VPN start, so each lab run with a new helper asked for the Mac's password (2026-12-28).
+    static func helperFits(version: String, sameScript: Bool, testCopy: Bool) -> Bool {
+        testCopy ? (Int(version) ?? 0) >= refreshMinHelperVersion : version == resolverHelperVersion && sameScript
     }
 
     /// The number the installed helper answers `check` with, when sudo runs it without a password.
@@ -721,7 +858,7 @@ enum Setup {
             if helperState() == .current && copiesMatchBundle() && !copiesCouldShareStorage() { return nil }
             guard canRefreshHelper() else { return "The installed helper cannot update itself from here." }
             // The refresh that runs first is the installed helper's. When it has brought a newer helper,
-            // that one has not done its work yet (v7: clones instead of copies), so it runs once more.
+            // that one has not done its work yet (v7: clones instead of copies; v18: the ad blocker's list), so it runs once more.
             for pass in 1...2 {
                 let r = run("/usr/bin/sudo", ["-n", resolverHelperPath, "refresh", Bundle.main.bundlePath])
                 let said = r.output.trimmed
@@ -730,9 +867,11 @@ enum Setup {
                     return said.isEmpty ? "The helper did not accept this update." : said
                 }
                 Log.shared.write("helper refreshed from this app, no password: \(said)")
-                if pass == 2 || !copiesCouldShareStorage() { break }
+                if pass == 2 || (copiesMatchBundle() && !copiesCouldShareStorage()) { break }
             }
             refreshedSinceLaunch = true
+            // A launch's Anti Ban block ran against the old helper (no ai-on before v14): set it with the new one.
+            DispatchQueue.main.async { if ConnectionStore.shared.antiBan { AntiBan.apply() } }
             return helperState() == .current && copiesMatchBundle() ? nil : "The helper was refreshed but still does not match this app."
         }
     }
@@ -756,10 +895,11 @@ enum Setup {
         return FileManager.default.contentsEqual(atPath: bundledOpenVPNPath, andPath: openvpnCopyDir + "/openvpn")
     }
 
-    /// True when the root-owned Xray and address list are the ones inside this FiveT.
+    /// True when the root-owned Xray, address list and ad blocker list are the ones inside this FiveT.
     static func xrayCopyMatches() -> Bool {
         let fm = FileManager.default
-        guard fm.contentsEqual(atPath: bundledXrayGeoPath, andPath: xrayCopyDir + "/geoip-lite.dat") else { return false }
+        guard fm.contentsEqual(atPath: bundledXrayGeoPath, andPath: xrayCopyDir + "/geoip-lite.dat"),
+              fm.contentsEqual(atPath: bundledAdListPath, andPath: xrayCopyDir + "/adblock.dat") else { return false }
         if let a = cdhash(bundledXrayPath), let b = cdhash(xrayCopyDir + "/xray") { return a == b }
         return fm.contentsEqual(atPath: bundledXrayPath, andPath: xrayCopyDir + "/xray")
     }
@@ -921,11 +1061,12 @@ enum Setup {
         if ovpn.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) {
             return "FiveT will not copy \(ovpn): the path has unexpected characters."
         }
-        let xray = bundledXrayPath, geo = bundledXrayGeoPath
-        guard FileManager.default.isExecutableFile(atPath: xray), FileManager.default.fileExists(atPath: geo) else {
+        let xray = bundledXrayPath, geo = bundledXrayGeoPath, ads = bundledAdListPath
+        guard FileManager.default.isExecutableFile(atPath: xray), FileManager.default.fileExists(atPath: geo),
+              FileManager.default.fileExists(atPath: ads) else {
             return "This copy of FiveT has no Xray inside. Download FiveT again from \(downloadPage)."
         }
-        let script = "do shell script \(appleScriptString(installCommands(sources: sources, openvpn: ovpn, xray: xray, geo: geo)))"
+        let script = "do shell script \(appleScriptString(installCommands(sources: sources, openvpn: ovpn, xray: xray, geo: geo, ads: ads)))"
             + " with prompt \(appleScriptString("FiveT needs your Mac password once, to install the helper that starts and stops the VPN."))"
             + " with administrator privileges"
         Log.shared.write("installing helper v\(resolverHelperVersion) (sudoers rule + root helper + copy of \(sources.map(\.lastPathComponent).joined(separator: ", ")), openvpn, xray)")
@@ -946,7 +1087,7 @@ enum Setup {
     /// sudoers rule (checked by visudo), each written under a temporary name and moved into place.
     /// The copy loses the quarantine flag a browser download puts on FiveT.app: macOS kills a
     /// quarantined unsigned program when it starts, and `cp` keeps the flag.
-    static func installCommands(sources: [URL], openvpn: String, xray: String, geo: String) -> String {
+    static func installCommands(sources: [URL], openvpn: String, xray: String, geo: String, ads: String) -> String {
         func b64(_ s: String) -> String { Data(s.utf8).base64EncodedString() }
         let dir = openfortivpnCopyDir, dtmp = openfortivpnCopyDir + ".tmp"
         let vdir = openvpnCopyDir, vtmp = openvpnCopyDir + ".tmp"
@@ -979,15 +1120,16 @@ enum Setup {
             "/bin/chmod -R 0755 \(vtmp)",
             "/bin/rm -rf \(vdir)",
             "/bin/mv \(vtmp) \(vdir)",
-            // Xray and the address list its routing reads (found next to it: XRAY_LOCATION_ASSET).
+            // Xray, the address list and the ad blocker's list its routing reads (found next to it: XRAY_LOCATION_ASSET).
             "/bin/rm -rf \(xtmp)",
             "/bin/mkdir \(xtmp)",
             "/bin/cp \(shellQuote(xray)) \(xtmp)/xray",
             "/bin/cp \(shellQuote(geo)) \(xtmp)/geoip-lite.dat",
+            "/bin/cp \(shellQuote(ads)) \(xtmp)/adblock.dat",
             "/usr/bin/xattr -dr com.apple.quarantine \(xtmp)",
             "/usr/sbin/chown -R root:wheel \(xtmp)",
             "/bin/chmod 0755 \(xtmp) \(xtmp)/xray",
-            "/bin/chmod 0644 \(xtmp)/geoip-lite.dat",
+            "/bin/chmod 0644 \(xtmp)/geoip-lite.dat \(xtmp)/adblock.dat",
             "/bin/rm -rf \(xdir)",
             "/bin/mv \(xtmp) \(xdir)",
             // Which build the copies come from: `refresh` never goes back to an older one.

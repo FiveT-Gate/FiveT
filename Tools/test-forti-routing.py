@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Live test of Forti routing ("Use Forti only for company networks") against real gateways.
+"""Live test of Forti routing (Forti carries only the company's networks) against real gateways.
 
-Drives the installed FiveT through its CLI, runs every scenario (each Forti alone, in both modes, with a VPN
+Drives the installed FiveT through its CLI, runs every scenario (each Forti alone, with a VPN
 before and after, two Fortis, VPN swaps, reconnects, drops), and after each one records: what FiveT reports,
 the routes over the tunnels, the default route, the Mac's DNS, the address websites see, and for every test
 site whether it answered, how fast, at which address and over which interface. Writes results.jsonl and
@@ -16,8 +16,7 @@ sites.json (keep it under build/, it names private company sites):
    "international": [...], "iranian": [...], "local": "192.168.1.1"}
 
 Safety: stops at the first failed Forti login (a gateway may ban the address after a few), never retries a
-login, waits for a fresh one-time code between logins, and at the end disconnects everything and puts each
-Forti connection's switch back to what it was.
+login, waits for a fresh one-time code between logins, and at the end disconnects everything.
 """
 import concurrent.futures as cf, datetime as dt, json, os, re, socket, subprocess, sys, time
 
@@ -125,30 +124,25 @@ def probe(cfg, up_forti):
 # ---------- scenarios ----------
 
 def scenarios(F, V):
-    """F: Forti names (1 or 2), V: VPN names (1 or 2). Steps: ("c", name, company_only|None), ("d", name), ("D",)."""
+    """F: Forti names (1 or 2), V: VPN names (1 or 2). Steps: ("c", name), ("d", name), ("D",)."""
     f1 = F[0]; f2 = F[1] if len(F) > 1 else None
     v1 = V[0]; v2 = V[1] if len(V) > 1 else None
     S = [("S01", "nothing connected (baseline)", [("D",)]),
-         ("S02", f"{v1} alone (VPN baseline)", [("D",), ("c", v1, None)])]
+         ("S02", f"{v1} alone (VPN baseline)", [("D",), ("c", v1)])]
     n = 3
     for f in [x for x in (f1, f2) if x]:
-        for co, mode in ((False, "full mode (switch off)"), (True, "company-only")):
-            S.append((f"S{n:02d}", f"{f} alone, {mode}", [("D",), ("c", f, co)])); n += 1
-    for f in [x for x in (f1, f2) if x]:
-        for co, mode in ((True, "company-only"), (False, "full mode")):
-            S.append((f"S{n:02d}", f"{v1} first, then {f} {mode}", [("D",), ("c", v1, None), ("c", f, co)])); n += 1
-            S.append((f"S{n:02d}", f"{f} {mode} first, then {v1}", [("D",), ("c", f, co), ("c", v1, None)])); n += 1
+        S.append((f"S{n:02d}", f"{f} alone", [("D",), ("c", f)])); n += 1
+        S.append((f"S{n:02d}", f"{v1} first, then {f}", [("D",), ("c", v1), ("c", f)])); n += 1
+        S.append((f"S{n:02d}", f"{f} first, then {v1}", [("D",), ("c", f), ("c", v1)])); n += 1
     if f2:
-        S += [(f"S{n:02d}", f"{f1} then {f2}, both company-only", [("D",), ("c", f1, True), ("c", f2, True)]),
-              (f"S{n+1:02d}", f"{f2} then {f1}, both company-only", [("D",), ("c", f2, True), ("c", f1, True)]),
-              (f"S{n+2:02d}", f"{v1} + {f1} + {f2}, all company-only", [("D",), ("c", v1, None), ("c", f1, True), ("c", f2, True)]),
-              (f"S{n+3:02d}", f"{f1} full + {f2} company-only", [("D",), ("c", f1, False), ("c", f2, True)])]
-        n += 4
-    S.append((f"S{n:02d}", f"{f1} company-only: disconnect and connect again (reconnect)", [("D",), ("c", f1, True), ("d", f1), ("c", f1, True)])); n += 1
+        S += [(f"S{n:02d}", f"{f1} then {f2}", [("D",), ("c", f1), ("c", f2)]),
+              (f"S{n+1:02d}", f"{f2} then {f1}", [("D",), ("c", f2), ("c", f1)]),
+              (f"S{n+2:02d}", f"{v1} + {f1} + {f2}", [("D",), ("c", v1), ("c", f1), ("c", f2)])]
+        n += 3
+    S.append((f"S{n:02d}", f"{f1}: disconnect and connect again (reconnect)", [("D",), ("c", f1), ("d", f1), ("c", f1)])); n += 1
     if v2:
-        S.append((f"S{n:02d}", f"{f1} company-only + {v1}, then swap VPN to {v2}", [("D",), ("c", f1, True), ("c", v1, None), ("c", v2, None)])); n += 1
-    S.append((f"S{n:02d}", f"{f1} company-only + {v1}, then {v1} disconnected (VPN drop)", [("D",), ("c", f1, True), ("c", v1, None), ("d", v1)])); n += 1
-    S.append((f"S{n:02d}", f"{f1} company-only, then switch turned off while connected (no change until reconnect)", [("D",), ("c", f1, True), ("c", f1, False)])); n += 1
+        S.append((f"S{n:02d}", f"{f1} + {v1}, then swap VPN to {v2}", [("D",), ("c", f1), ("c", v1), ("c", v2)])); n += 1
+    S.append((f"S{n:02d}", f"{f1} + {v1}, then {v1} disconnected (VPN drop)", [("D",), ("c", f1), ("c", v1), ("d", v1)])); n += 1
     S.append((f"S{n:02d}", "everything disconnected again (clean-up check)", [("D",)]))
     return S
 
@@ -160,7 +154,6 @@ class Runner:
         self.last_login = {}
         self.ref = {}   # exit addresses learned in the baselines
         self.crashes = crash_count()
-        self.full_gateway = {}   # Forti name -> True when its gateway sends all traffic (half routes seen in full mode)
 
     def wait_fresh_code(self, name):
         if name not in self.otp or name not in self.last_login:
@@ -176,10 +169,8 @@ class Runner:
             return fivet("disconnect")
         if s[0] == "d":
             return fivet("disconnect", s[1])
-        name, co = s[1], s[2]
+        name = s[1]
         args = ["connect", name, "--timeout", "90"]
-        if co is not None:
-            args += ["--company-only", "on" if co else "off"]
         is_forti = name in self.cfg["forti"]
         if is_forti:
             self.wait_fresh_code(name)
@@ -194,23 +185,23 @@ class Runner:
 
     def run(self, sid, title, steps):
         t0 = dt.datetime.now().astimezone().isoformat(timespec="seconds")
-        results, up_forti = [], {}
+        results, up_forti = [], set()
         for s in steps:
             r = self.step(s)
             results.append({"step": list(s), "outcome": r.get("outcome"), "message": (r.get("message") or "")[:200]})
             if s[0] == "D":
                 up_forti.clear()
             elif s[0] == "d":
-                up_forti.pop(s[1], None)
+                up_forti.discard(s[1])
             elif s[1] in self.cfg["forti"]:
-                up_forti[s[1]] = s[2]
+                up_forti.add(s[1])
             time.sleep(1)
         time.sleep(5)   # FiveT narrows the routes about 1 s after the tunnel is up
         p = probe(self.cfg, up_forti)
         log = fivet("log", "--since", t0, "--lines", "200")
         lines = [l for l in (log.get("lines") or log.get("log") or []) if isinstance(l, str)
                  and re.search(r"company networks|routes via tunnel|error|ERROR|failed|disconnect", l)]
-        rec = {"id": sid, "title": title, "started": t0, "steps": results, "up_forti": up_forti, "probe": p, "log": lines[-40:]}
+        rec = {"id": sid, "title": title, "started": t0, "steps": results, "up_forti": sorted(up_forti), "probe": p, "log": lines[-40:]}
         rec["checks"] = self.checks(sid, steps, up_forti, p)
         return rec
 
@@ -224,27 +215,15 @@ class Runner:
             self.ref["direct"] = p["exit"]["ip"]; self.ref["intl_direct"] = {r["url"]: r["ok"] for r in p["international"]}
         if sid == "S02":
             self.ref["vpn"] = p["exit"]["ip"]; self.ref["intl_vpn"] = {r["url"]: r["ok"] for r in p["international"]}
-        for f, co in up_forti.items():
+        for f in sorted(up_forti):
             s = sessions.get(f)
             add(s and s["state"] == "connected", f"{f} is connected")
             if not s:
                 continue
-            half = HALF <= set(s["routes"])
-            if co is False and len(steps) == 2 and not vpn_up:
-                self.full_gateway[f] = half   # learned in the "alone, full mode" scenario
-                self.ref[("codes", f)] = {r["url"]: r["code"] for r in p["company"][f]}
-            if co:
-                add(not half, f"{f}: no all-traffic routes on {s['iface']} (company-only)")
-                add(not set(s["dns"]) & set(p["mac_dns"][:1]), f"{f}: its DNS {s['dns']} is not the Mac's main DNS ({p['mac_dns'][:1]})")
-            # A company site must answer the way it does with Forti in full mode (same status code): a 403 or
-            # no answer where full mode got a page means the site only lets the company's address in.
-            want = self.ref.get(("codes", f), {})
+            add(not HALF <= set(s["routes"]), f"{f}: no all-traffic routes on {s['iface']}")
+            add(not set(s["dns"]) & set(p["mac_dns"][:1]), f"{f}: its DNS {s['dns']} is not the Mac's main DNS ({p['mac_dns'][:1]})")
             for r in p["company"][f]:
-                w = want.get(r["url"])
-                if w is None:
-                    add(r["ok"], f"{f}: {r['url']} answers ({r['code']}, dns {r['dns']}, via {r['iface'] or '?'})")
-                else:
-                    add(r["code"] == w or w == "000", f"{f}: {r['url']} {r['code']} as in full mode ({w}), dns {r['dns']}, via {r['iface'] or '?'}")
+                add(r["ok"], f"{f}: {r['url']} answers ({r['code']}, dns {r['dns']}, via {r['iface'] or '?'})")
         # International sites: each one that answered in the matching baseline (no VPN: S01, a VPN: S02) answers now.
         base = self.ref.get("intl_vpn" if vpn_up else "intl_direct") or {}
         for r in p["international"]:
@@ -257,11 +236,10 @@ class Runner:
         if p["local_ok"] is not None:
             add(p["local_ok"], "the local router still answers")
         add(p["default_iface"] and not p["default_iface"].startswith("ppp"), f"default route stays on {p['default_iface']}")
-        full_up = [f for f, co in up_forti.items() if co is False and self.full_gateway.get(f)]
         if vpn_up and self.ref.get("direct"):
             # Any VPN's address (each VPN has its own), never the Mac's own one.
-            add(p["exit"]["ip"] != self.ref["direct"] or bool(full_up), f"websites see a VPN's address, not the Mac's own ({p['exit']['ip']} {p['exit']['country']})")
-        elif up_forti and not full_up and self.ref.get("direct"):
+            add(p["exit"]["ip"] != self.ref["direct"], f"websites see a VPN's address, not the Mac's own ({p['exit']['ip']} {p['exit']['country']})")
+        elif up_forti and self.ref.get("direct"):
             add(p["exit"]["ip"] == self.ref["direct"], f"websites see the Mac's normal address, not the company's ({p['exit']['ip']} {p['exit']['country']})")
         if not up_forti:
             add(not any(k.startswith("ppp") for k in p["tunnel_routes"]), "no routes left on a ppp interface")
@@ -306,7 +284,6 @@ def main():
     only = set(sys.argv[sys.argv.index("--only") + 1].split(",")) if "--only" in sys.argv else None
     out = os.path.join("build", "test-runs", dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
     os.makedirs(out, exist_ok=True)
-    before = {c["name"]: c.get("company_networks_only", False) for c in fivet("list").get("connections", [])}
     run = Runner(cfg, out); recs = []
     try:
         for sid, title, steps in S:
@@ -322,19 +299,6 @@ def main():
         print(e, flush=True); open(os.path.join(out, "STOPPED.txt"), "w").write(str(e) + "\n")
     finally:
         fivet("disconnect")
-        # Each switch back to what it was. Saving it needs a connect: done only when it changed and the run
-        # was not stopped by a failed login (that gateway gets no further attempt).
-        stopped = os.path.exists(os.path.join(out, "STOPPED.txt"))
-        cur = {c["name"]: c.get("company_networks_only") for c in fivet("list").get("connections", [])}
-        for f in cfg["forti"]:
-            if cur.get(f) is not None and cur.get(f) != before.get(f, False):
-                if stopped:
-                    print(f"note: {f}'s switch is left {'on' if cur.get(f) else 'off'}; set it back in Settings", flush=True)
-                    continue
-                try:
-                    run.step(("c", f, before.get(f, False))); fivet("disconnect", f)
-                except SystemExit as e:
-                    print(e, flush=True)
         report(recs, out, cfg)
         print("report:", os.path.join(out, "report.md"), flush=True)
 

@@ -2,17 +2,33 @@
 # Builds FiveT.app into ./build.
 #   ./build.sh            build only
 #   ./build.sh --install  build and copy to /Applications
+#   ./build.sh --beta     the maintainer's beta (version <public>.<n>, diagnostics on), copied to /Applications
 #   ./build.sh --dmg      build a DISTRIBUTION copy (no seeded connections) and pack it as build/FiveT-<version>.dmg
 set -eu -o pipefail
 cd "$(dirname "$0")"
 
 MODE="${1:-}"
 
+# One beta a day, and a beta needs its monitoring (knowledge/beta-process.md): Tools/beta-gate.py.
+if [ "$MODE" = "--beta" ]; then
+  python3 -I Tools/beta-gate.py daily
+  python3 -I Tools/beta-gate.py check || { [ -n "${FIVET_SKIP_BETA_MONITOR:-}" ] && echo "! beta monitoring skipped: $FIVET_SKIP_BETA_MONITOR" >&2 || exit 1; }
+fi
+
+# Smart Connect's tests stay economical with data (knowledge/smart-connect-reliability.md, "Test traffic"): the code
+# now, the built app's own numbers below.
+python3 -I Tools/traffic-gate.py source
+
 # Seeded connections are kept out of git; a fresh clone gets an empty seed file.
 if [ ! -f Sources/fivet/LocalSeeds.swift ]; then
   printf 'import Foundation\n\nenum LocalSeeds { static var connections: [Connection] { [] } }\n' > Sources/fivet/LocalSeeds.swift
 fi
 # The key for .fivet backups: random, made once, kept out of git. A new key cannot open older backups.
+# A git worktree (agent or cores branch) takes the main checkout's key instead of making a second one.
+MAIN_KEY="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/../Sources/fivet/BackupKey.swift"
+if [ ! -f Sources/fivet/BackupKey.swift ] && [ -f "$MAIN_KEY" ]; then
+  cp "$MAIN_KEY" Sources/fivet/BackupKey.swift
+fi
 if [ ! -f Sources/fivet/BackupKey.swift ]; then
   printf 'enum BackupKey { static let hex = "%s" }\n' "$(openssl rand -hex 32)" > Sources/fivet/BackupKey.swift
 fi
@@ -73,7 +89,7 @@ if [ ! -x "$OVPN/openvpn" ] || [ ! -f "$OVPN/VERSION" ] || [ Tools/build-openvpn
 fi
 # And Xray, for V2Ray connections (the project's release build, pinned by SHA-256).
 XRAY=build/xray
-if [ ! -x "$XRAY/xray" ] || [ ! -f "$XRAY/VERSION" ] || [ Tools/fetch-xray.sh -nt "$XRAY/VERSION" ]; then
+if [ ! -x "$XRAY/xray" ] || [ ! -f "$XRAY/VERSION" ] || [ Tools/fetch-xray.sh -nt "$XRAY/VERSION" ] || [ Tools/adblock.py -nt "$XRAY/VERSION" ]; then
   Tools/fetch-xray.sh
 fi
 
@@ -92,7 +108,7 @@ cp -R "$OVPN/licenses" "$APP/Contents/Resources/openvpn-licenses"
 cp "$OVPN/NOTICE.txt" "$APP/Contents/Resources/openvpn-licenses/NOTICE.txt"
 cp "$XRAY/xray" "$APP/Contents/Helpers/xray"
 mkdir -p "$APP/Contents/Resources/xray"
-cp "$XRAY/geoip-lite.dat" "$APP/Contents/Resources/xray/geoip-lite.dat"
+cp "$XRAY/geoip-lite.dat" "$XRAY/adblock.dat" "$APP/Contents/Resources/xray/"
 cp -R "$XRAY/licenses" "$APP/Contents/Resources/xray-licenses"
 cp "$XRAY/NOTICE.txt" "$APP/Contents/Resources/xray-licenses/NOTICE.txt"
 
@@ -111,6 +127,15 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 plutil -insert FiveTOpenfortivpnVersion -string "$(cat "$OFV/VERSION")" "$APP/Contents/Info.plist"
 plutil -insert FiveTOpenVPNVersion -string "$(cat "$OVPN/VERSION")" "$APP/Contents/Info.plist"
 plutil -insert FiveTXrayVersion -string "$(cat "$XRAY/VERSION")" "$APP/Contents/Info.plist"
+# --beta: the maintainer's own beta, version <public>.<n> (1.34.1.1, 1.34.1.2, ...): Diag.swift turns the detailed
+# diagnostics on for a four-part version, and the next public release (higher) replaces it through the updater.
+if [ "$MODE" = "--beta" ]; then
+  BASE=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)
+  N=$(( $(cat "build/beta-$BASE" 2>/dev/null || echo 0) + 1 ))
+  echo "$N" > "build/beta-$BASE"
+  plutil -replace CFBundleShortVersionString -string "$BASE.$N" "$APP/Contents/Info.plist"
+  echo "▸ beta $BASE.$N (detailed diagnostics in ~/Library/Logs/fivet/diag)"
+fi
 cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
 # The picture the Windscribe panel shows when Windscribe is not installed (the panel copes without it).
 [ -f Resources/windscribe-missing.png ] && cp Resources/windscribe-missing.png "$APP/Contents/Resources/windscribe-missing.png"
@@ -159,6 +184,9 @@ else
   codesign --force --deep --sign - "$APP"
 fi
 
+# A refused app is removed: select-checks.py takes a finished app that is newer than the sources for a passed build.
+python3 -I Tools/traffic-gate.py app "$APP/Contents/MacOS/FiveT" || { rm -rf "$APP"; exit 1; }
+
 # Submits a file to Apple's notary service and waits for the verdict (usually 1-5 minutes).
 notarize() {
   echo "▸ notarizing $(basename "$1")"
@@ -173,7 +201,7 @@ notarize() {
 }
 
 case "$MODE" in
---install)
+--install|--beta)
   echo "▸ installing to /Applications"
   pkill -x FiveT 2>/dev/null || true
   pkill -x fivet 2>/dev/null || true
@@ -184,6 +212,7 @@ case "$MODE" in
   touch /Applications/FiveT.app
   killall Dock 2>/dev/null || true
   echo "✓ installed: /Applications/FiveT.app"
+  if [ "$MODE" = "--beta" ]; then python3 -I Tools/beta-gate.py record "$BASE.$N"; fi
   ;;
 --dmg)
   # Safety net: the shipped binary must not contain the developer's seeded credentials.

@@ -253,19 +253,24 @@ enum WindscribeCLI {
         var firstByteMs: Double?
         /// Megabits per second over the whole download; nil when nothing came.
         var mbps: Double?
+        /// What it cost in data (0 when curl did not say).
+        var bytes = 0.0
     }
 
     /// What a failed page test is stored as (a route whose pings come back but whose web pages do not).
     static let webFailedMs = 9999.0
     private static let webURL = "https://cp.cloudflare.com/generate_204"
-    private static let speedURL = "https://speed.cloudflare.com/__down?bytes=25000000"
+    private static func speedURL(_ bytes: Int) -> String { "https://speed.cloudflare.com/__down?bytes=\(bytes)" }
+    /// The bufferbloat test's download: it has to last as long as the series beside it, which ends it.
+    static let loadBytes = 25_000_000
     private static let uploadURL = "https://speed.cloudflare.com/__up"
 
     /// `curl` on `url` for at most `maxSeconds`; a download cut off by the limit still counts, over the time it ran.
     /// `socksPort`: through FiveT's local SOCKS proxy (a VPN that carries only apps) instead of the Mac's route.
-    static func fetch(_ url: String, maxSeconds: Int, socksPort: Int? = nil) async -> Transfer {
+    /// `firstBytes`: only that much of a file whose size is not ours to choose.
+    static func fetch(_ url: String, maxSeconds: Int, socksPort: Int? = nil, firstBytes: Int? = nil) async -> Transfer {
         let proxy = socksPort.map { ["--socks5-hostname", "127.0.0.1:\($0)"] } ?? []
-        let out = await run("/usr/bin/curl", ["-s", "-o", "/dev/null", "--max-time", "\(maxSeconds)"] + proxy
+        let out = await run("/usr/bin/curl", ["-s", "-o", "/dev/null", "--max-time", "\(maxSeconds)"] + proxy + (firstBytes.map { ["-r", "0-\($0 - 1)"] } ?? [])
                                               + ["-w", "%{time_starttransfer} %{speed_download} %{http_code} %{size_download} %{time_total}", url],
                             timeout: TimeInterval(maxSeconds + 3))
         return parseTransfer(out.text)
@@ -273,12 +278,14 @@ enum WindscribeCLI {
 
     static func parseTransfer(_ text: String) -> Transfer {
         let f = text.split(whereSeparator: \.isWhitespace)
-        guard f.count >= 3, f[2] == "200" || f[2] == "204", let t = Double(f[0]), t > 0 else { return Transfer() }
+        guard f.count >= 3, ["200", "204", "206"].contains(f[2]), let t = Double(f[0]), t > 0 else { return Transfer() }
         var bytesPerSecond = Double(f[1]) ?? 0
         // The speed of the download itself: the time before the first byte (DNS, connecting, TLS) is not part of it.
         // Counting it made every fast route look slow, because a short download is mostly that wait.
-        if f.count >= 5, let size = Double(f[3]), let total = Double(f[4]), total - t > 0.2 { bytesPerSecond = size / (total - t) }
-        return Transfer(firstByteMs: t * 1000, mbps: bytesPerSecond > 0 ? bytesPerSecond * 8 / 1_000_000 : nil)
+        // A few KB in an instant say nothing about the speed; a megabyte does, however quick (a 4 MB test on a fast route).
+        let size = f.count >= 4 ? Double(f[3]) ?? 0 : 0
+        if f.count >= 5, let total = Double(f[4]), total - t > (size >= 1_000_000 ? 0.02 : 0.2) { bytesPerSecond = size / (total - t) }
+        return Transfer(firstByteMs: t * 1000, mbps: bytesPerSecond > 0 ? bytesPerSecond * 8 / 1_000_000 : nil, bytes: size)
     }
 
     /// How long a fresh HTTPS request takes to start answering, in ms: the middle of three tries.
@@ -365,19 +372,18 @@ enum WindscribeCLI {
                    loss: Double(rows.count - times.count) / Double(rows.count) * 100)
     }
 
-    /// The same series while a download fills the line: the rise over the idle one is the bufferbloat.
+    /// The same series while a download fills the line: the rise over the idle one is the bufferbloat. The download
+    /// ends with the series (leaving the scope cancels it): the rest of it would only cost data.
     static func loadedRTT(socksPort: Int? = nil, count: Int = 8) async -> RTT {
-        async let load = fetch(speedURL, maxSeconds: 4, socksPort: socksPort)
+        async let _ = fetch(speedURL(loadBytes), maxSeconds: 4, socksPort: socksPort)
         try? await Task.sleep(nanoseconds: 700_000_000)
-        let r = await rtt(socksPort: socksPort, count: count)
-        _ = await load
-        return r
+        return await rtt(socksPort: socksPort, count: count)
     }
 
     /// `windows` downloads one after the other: the worst one says whether the line stalls, the middle one is its speed.
-    static func sustained(socksPort: Int? = nil, windows: Int = 3, seconds: Int = 2, streams: Int = 1, url: String? = nil) async -> (min: Double, median: Double) {
+    static func sustained(socksPort: Int? = nil, windows: Int = 3, seconds: Int = 2, streams: Int = 1, maxBytes: Int = SmartGoal.testCap, url: String? = nil) async -> (min: Double, median: Double) {
         var speeds: [Double] = []
-        for _ in 0..<windows where !Task.isCancelled { speeds.append(await downloadSpeed(socksPort: socksPort, seconds: seconds, streams: streams, url: url)) }
+        for _ in 0..<windows where !Task.isCancelled { speeds.append(await downloadSpeed(socksPort: socksPort, seconds: seconds, streams: streams, maxBytes: maxBytes, url: url)) }
         let s = speeds.sorted()
         return (s.first ?? 0, s.isEmpty ? 0 : s[s.count / 2])
     }
@@ -399,14 +405,14 @@ enum WindscribeCLI {
         return (loc, v["colo"] ?? "")
     }
 
-    /// Upload speed in Mbit/s: as much of 25 MB as goes up within `seconds` (a cut-off upload counts, over the
+    /// Upload speed in Mbit/s: as much of `maxBytes` as goes up within `seconds` (a cut-off upload counts, over the
     /// time it ran after connecting), summed over `streams` at once; 0 when nothing went.
-    static func uploadSpeed(socksPort: Int? = nil, seconds: Int = 4, streams: Int = 1) async -> Double {
+    static func uploadSpeed(socksPort: Int? = nil, seconds: Int = 4, streams: Int = 1, maxBytes: Int = SmartGoal.testCap) async -> Double {
         let file = NSTemporaryDirectory() + "fivet-upload-\(UUID().uuidString).bin"
-        guard FileManager.default.createFile(atPath: file, contents: Data(count: 25_000_000)) else { return 0 }
+        guard FileManager.default.createFile(atPath: file, contents: Data(count: maxBytes)) else { return 0 }
         defer { try? FileManager.default.removeItem(atPath: file) }
         let proxy = socksPort.map { ["--socks5-hostname", "127.0.0.1:\($0)"] } ?? []
-        return await withTaskGroup(of: Double.self) { group in
+        let (mbps, bytes) = await withTaskGroup(of: (Double, Double).self) { group -> (Double, Double) in
             for _ in 0..<max(1, streams) {
                 group.addTask {
                     let out = await run("/usr/bin/curl", ["-s", "-o", "/dev/null", "--max-time", "\(seconds)"] + proxy
@@ -414,22 +420,27 @@ enum WindscribeCLI {
                                                              "-w", "%{size_upload} %{time_pretransfer} %{time_total}", uploadURL],
                                         timeout: TimeInterval(seconds + 3))
                     let f = out.text.split(whereSeparator: \.isWhitespace).compactMap { Double($0) }
-                    guard f.count == 3, f[2] - f[1] > 0.2, f[0] > 0 else { return 0 }
-                    return f[0] * 8 / (f[2] - f[1]) / 1_000_000
+                    guard f.count == 3, f[2] - f[1] > 0.2, f[0] > 0 else { return (0, f.first ?? 0) }
+                    return (f[0] * 8 / (f[2] - f[1]) / 1_000_000, f[0])
                 }
             }
-            return await group.reduce(0, +)
+            return await group.reduce((0, 0)) { ($0.0 + $1.0, $0.1 + $1.1) }
         }
+        Diag.event("speedtest", ["up": true, "mb": bytes / 1_000_000, "mbps": mbps, "seconds": seconds])
+        return mbps
     }
 
-    /// Download speed in Mbit/s: as much of 25 MB as comes within 4 s (a fixed time, so a fast route is measured at
-    /// full speed and a slow one does not hold the test up); 0 when nothing came. `streams` at once are summed;
-    /// `url` replaces Cloudflare's file (the CDN a job really uses).
-    static func downloadSpeed(socksPort: Int? = nil, seconds: Int = 4, streams: Int = 1, url: String? = nil) async -> Double {
-        await withTaskGroup(of: Double.self) { group in
-            for _ in 0..<max(1, streams) { group.addTask { await fetch(url ?? speedURL, maxSeconds: seconds, socksPort: socksPort).mbps ?? 0 } }
-            return await group.reduce(0, +)
+    /// Download speed in Mbit/s: as much of `maxBytes` (per stream) as comes within `seconds`, so a slow route does not
+    /// hold the test up and a fast one does not eat data; 0 when nothing came. `streams` at once are summed; `url`
+    /// replaces Cloudflare's file (the CDN a job really uses).
+    static func downloadSpeed(socksPort: Int? = nil, seconds: Int = 4, streams: Int = 1, maxBytes: Int = SmartGoal.testCap, url: String? = nil) async -> Double {
+        let (mbps, bytes) = await withTaskGroup(of: Transfer.self) { group -> (Double, Double) in
+            for _ in 0..<max(1, streams) { group.addTask { await fetch(url ?? speedURL(maxBytes), maxSeconds: seconds, socksPort: socksPort, firstBytes: url == nil ? nil : maxBytes) } }
+            return await group.reduce((0, 0)) { ($0.0 + ($1.mbps ?? 0), $0.1 + $1.bytes) }
         }
+        // What the tests cost in data (the beta review adds them up). A test that was stopped is not counted.
+        Diag.event("speedtest", ["up": false, "mb": bytes / 1_000_000, "mbps": mbps, "seconds": seconds])
+        return mbps
     }
 }
 
@@ -591,6 +602,12 @@ enum WindscribeCheck {
         let fetched = WindscribeCLI.parseTransfer("0.312000 1250000.000 200")
         check(fetched.firstByteMs == 312 && fetched.mbps == 10, "transfer: first byte and Mbit/s")
         check(WindscribeCLI.parseTransfer("0.000000 0.000 000") == WindscribeCLI.Transfer(), "transfer: nothing came")
+        let quickOne = WindscribeCLI.parseTransfer("0.500000 6400000.000 200 4000000 0.625000")
+        check(quickOne.mbps == 256 && quickOne.bytes == 4_000_000, "transfer: a small test on a fast route is not timed with its handshake")
+        check(SmartGoal.general.testBytes(up: false) == 4_000_000 && SmartGoal.video.testBytes(up: false) == 7_500_000
+              && SmartGoal.call.testBytes(up: true) == 3_750_000 && SmartGoal.upload.testBytes(up: true) == 12_500_000
+              && SmartGoal.all.allSatisfy { (1_000_000...25_000_000).contains($0.testBytes(up: false)) && (1_000_000...25_000_000).contains($0.testBytes(up: true)) },
+              "smart goals: no test downloads or uploads more than its score can use")
         func route(_ ping: Double, _ speed: Double?, web: Double? = 300) -> WindscribeResult {
             WindscribeResult(code: "DE", country: "Germany", city: "Berlin", proto: "wireguard", port: 443, outcome: .works,
                              avg: ping, loss: 0, seconds: 20, date: Date(), jitter: 2, web: web, speed: speed)
@@ -636,14 +653,28 @@ enum WindscribeCheck {
               "smart goal: site entries are safe for curl")
         check(SmartGoal.general.adding(["netflix.com"]).name == "custom" && SmartGoal.chatbot.adding(["x.com"]).sites.contains("x.com"), "smart goal: extra sites")
         check(SmartConnect.rank([(v1, 90, 50, 100, 1), (v2, 60, 10, 400, 0), (v3, nil, nil, nil, 0)]) == [v2, v1], "smart connect: a VPN that opens all the sites goes first, an unscored one is left out")
-        check(SmartConnect.keeps(upScore: 80, upSiteFails: 0, bestScore: 89, bestSiteFails: 0), "smart connect: 9 points more does not switch")
-        check(!SmartConnect.keeps(upScore: 80, upSiteFails: 0, bestScore: 90, bestSiteFails: 0), "smart connect: 10 points more switches")
-        check(!SmartConnect.keeps(upScore: 95, upSiteFails: 2, bestScore: 60, bestSiteFails: 0) && !SmartConnect.keeps(upScore: nil, upSiteFails: 0, bestScore: 50, bestSiteFails: 0), "smart connect: the VPN that is up stays only if it has a score and opens no fewer sites")
+        check(SmartConnect.keeps(upScore: 80, upSiteGap: 0, bestScore: 89, bestSiteGap: 0), "smart connect: 9 points more does not switch")
+        check(!SmartConnect.keeps(upScore: 80, upSiteGap: 0, bestScore: 90, bestSiteGap: 0), "smart connect: 10 points more switches")
+        check(!SmartConnect.keeps(upScore: 95, upSiteGap: 2, bestScore: 60, bestSiteGap: 0) && !SmartConnect.keeps(upScore: nil, upSiteGap: 0, bestScore: 50, bestSiteGap: 0), "smart connect: the VPN that is up stays only if it has a score and opens no fewer sites")
         check(SmartConnect.failoverOrder(ring: [v1, v2, v3], from: v1, scores: [v3: 70, v2: 40]) == [v3, v2], "failover: the best score of the others first")
         check(SmartConnect.failoverOrder(ring: [v1, v2, v3], from: v2, scores: [:]) == [v3, v1], "failover: no scores: the next in the ring, as before")
         check(SmartConnect.failoverOrder(ring: [v1], from: v1, scores: [:]).isEmpty, "failover: a ring of one has nowhere to go")
-        check(SmartConnect.rank([(v1, 60, 10, 400, 1), (v2, 60, 10, 200, 1), (v3, 70, 5, 600, 2)]) == [v3, v2, v1], "smart connect: blocked sites still leave candidates, with web latency breaking score and speed ties")
-        check(SmartConnect.keeps(upScore: 80, upSiteFails: 1, bestScore: 89, bestSiteFails: 1), "smart connect: the same site coverage still uses the score margin")
+        check(SmartConnect.rank([(v1, 60, 10, 400, 1), (v2, 60, 10, 200, 1), (v3, 70, 5, 600, 1)]) == [v3, v2, v1], "smart connect: blocked sites still leave candidates, with web latency breaking score and speed ties")
+        check(SmartConnect.keeps(upScore: 80, upSiteGap: 1, bestScore: 89, bestSiteGap: 1), "smart connect: the same site coverage still uses the score margin")
+        check(SmartConnect.byName([("A", 1), ("A", 2), ("B", 3)]) == ["A": 1, "A (2)": 2, "B": 3], "smart connect: two VPNs with the same name do not end the app when the test is logged")
+        // 2026-12-24: missing two of seven counted like missing all seven, so the score alone chose.
+        let gap = SmartConnect.siteGap
+        check(gap(0, 7) == 0 && gap(1, 7) == 1 && gap(3, 7) == 1 && gap(4, 7) == 2 && gap(7, 7) == 2 && gap(1, 2) == 1 && gap(1, 1) == 2 && gap(2, nil) == 1,
+              "smart connect: a VPN that misses more than half of the sites is worse than one that misses some")
+        check(SmartConnect.rank([(v1, 95, 50, 100, gap(7, 7)), (v2, 40, 5, 900, gap(2, 7))]) == [v2, v1]
+              && !SmartConnect.keeps(upScore: 95, upSiteGap: gap(7, 7), bestScore: 40, bestSiteGap: gap(2, 7)),
+              "smart connect: one that opens 5 of 7 sites beats one that opens none, whatever the score, also when that one is up")
+        check(SmartConnect.keeps(upScore: 80, upSiteGap: gap(3, 7), bestScore: 85, bestSiteGap: gap(1, 7)), "smart connect: a site or two more is no reason to switch")
+        // Report 39, 2026-12-27: a VPN whose line cuts YouTube by name passed as "opens every site", because youtube.com
+        // opened on one of its eight addresses. youtu.be failed on every address, every time.
+        let all = SmartConnect.requiredSites.count
+        check(SmartConnect.requiredSites.contains("youtu.be") && !SmartConnect.keeps(upScore: 35, upSiteGap: gap(1, all), bestScore: 19, bestSiteGap: gap(0, all)),
+              "smart connect: a VPN that cuts YouTube is found by youtu.be, and does not stay over one that opens every site")
         check(SmartConnect.failoverOrder(ring: [v1, v2, v3], from: v2, scores: [v1: 0, v2: 99, v3: 0]) == [v3, v1], "failover: equal scores keep ring order and exclude the current VPN")
         check(SmartConnect.failoverOrder(ring: [v1, v2], from: v3, scores: [v1: 99]).isEmpty, "failover: a missing current VPN has no successor")
         let legacyScores = Data(#"{"network|connection":{"score":75,"speed":20,"web":300}}"#.utf8)

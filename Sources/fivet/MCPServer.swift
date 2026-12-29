@@ -53,7 +53,8 @@ enum MCPPaths {
 struct RPCError: Error {
     let code: Int
     let message: String
-    init(_ code: Int, _ message: String) { self.code = code; self.message = message }
+    let data: [String: Any]?
+    init(_ code: Int, _ message: String, data: [String: Any]? = nil) { self.code = code; self.message = message; self.data = data }
 }
 
 enum MCPJSON {
@@ -157,8 +158,29 @@ final class MCPClientSession {
     let writer: LineWriter
     var clientName = "assistant"
 
+    /// A request that is being answered.
+    final class Call { fileprivate var cancelled = false }
+    private let lock = NSLock()
+    private var calls: [AnyHashable: Call] = [:]
+
     init(fd: Int32) { self.fd = fd; writer = LineWriter(fd: fd) }
     func send(_ object: [String: Any]) { writer.send(object) }
+
+    func begin(_ id: AnyHashable) -> Call {
+        let call = Call()
+        lock.lock(); calls[id] = call; lock.unlock()
+        return call
+    }
+    /// The assistant no longer waits for this answer: it must not get one. What the tool started goes on.
+    func cancel(_ id: AnyHashable) {
+        lock.lock(); calls[id]?.cancelled = true; lock.unlock()
+    }
+    /// Whether the answer is still wanted.
+    func finish(_ id: AnyHashable, _ call: Call) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if calls[id] === call { calls[id] = nil }
+        return !call.cancelled
+    }
 }
 
 // MARK: - Server
@@ -168,8 +190,14 @@ final class MCPClientSession {
 /// for the moments it touches VPNManager / ConnectionStore.
 final class MCPServer: ObservableObject {
     static let shared = MCPServer()
-    static let protocolVersion = "2025-06-18"
-    static let supportedVersions: Set<String> = ["2024-11-05", "2025-03-26", "2025-06-18"]
+    /// The versions that start with `initialize`; the newest is what an unknown one gets.
+    static let protocolVersion = "2025-11-25"
+    static let supportedVersions: Set<String> = ["2024-11-05", "2025-03-26", "2025-06-18", protocolVersion]
+    /// The version without a handshake: every request names its version and its sender in `_meta`.
+    static let modernVersion = "2026-07-28"
+    static var allVersions: [String] { [modernVersion] + supportedVersions.sorted(by: >) }
+    private static let meta = "io.modelcontextprotocol/"
+    private static var serverInfo: [String: Any] { ["name": "fivet", "title": "FiveT VPN", "version": MCPPaths.appVersion] }
 
     @Published private(set) var isListening = false
     @Published private(set) var clientCount = 0
@@ -305,7 +333,7 @@ final class MCPServer: ObservableObject {
         Log.shared.write("[mcp] \(s.clientName) disconnected (\(n) left)", level: .debug)
     }
 
-    private func serve(_ session: MCPClientSession) {
+    func serve(_ session: MCPClientSession) {
         var reader = LineReader(fd: session.fd)
         while let line = reader.nextLine() {
             handle(line: line, session: session)
@@ -339,8 +367,10 @@ final class MCPServer: ObservableObject {
         let params = msg["params"] as? [String: Any] ?? [:]
         if isNotification {
             if method == "notifications/initialized" { Log.shared.write("[mcp] \(session.clientName) ready", level: .debug) }
+            if method == "notifications/cancelled", let asked = params["requestId"] as? AnyHashable { session.cancel(asked) }
             return
         }
+        let key = (id as? AnyHashable) ?? AnyHashable(""), call = session.begin(key)
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             let reply: [String: Any]
             do {
@@ -351,27 +381,29 @@ final class MCPServer: ObservableObject {
             } catch {
                 reply = errorReply(id: id!, RPCError(-32603, "\(error)"))
             }
-            session.send(reply)
+            if session.finish(key, call) { session.send(reply) }
         }
     }
 
     private func errorReply(id: Any, _ e: RPCError) -> [String: Any] {
-        ["jsonrpc": "2.0", "id": id, "error": ["code": e.code, "message": e.message]]
+        var error: [String: Any] = ["code": e.code, "message": e.message]
+        error["data"] = e.data
+        return ["jsonrpc": "2.0", "id": id, "error": error]
     }
 
     static let instructions = """
-        FiveT is a macOS menu bar app that manages FortiGate SSL-VPN (via openfortivpn), OpenVPN, V2Ray and Outline connections. \
+        FiveT is a macOS menu bar app that manages FortiGate SSL-VPN (via openfortivpn), OpenVPN, WireGuard, V2Ray and Outline connections. \
         Use list_connections to see the saved connections and get_status for the current state, including \
         the tunnel interface, the DNS servers and routes the gateway pushed. connect starts a tunnel and by \
         default waits until it is up or has failed (about 1 s when the gateway answers; up to timeout_seconds); \
-        it is idempotent. One VPN (OpenVPN, V2Ray, Outline) is up at a time, next to Forti connections: connect \
+        it is idempotent. One VPN (OpenVPN, WireGuard, V2Ray, Outline) is up at a time, next to Forti connections: connect \
         disconnects the VPN that is up first, the same as clicking another VPN in the menu, and leaves Forti \
         connections alone. disconnect stops it, with or without a name. \
         NetBird (the mesh VPN app, when installed) is reached by the name "NetBird" in connect and disconnect \
         (FiveT types its SSO login when needed; it runs next to the other VPNs); get_status and \
         list_connections show it under "netbird". \
         get_status reports the most recent tunnel at the top level and every tunnel under "sessions". \
-        With the kill switch on (Settings → General), a V2Ray, Outline or full-tunnel OpenVPN connection that \
+        With the kill switch on (Settings → General), a WireGuard, V2Ray, Outline or full-tunnel OpenVPN connection that \
         drops leaves the Mac's internet blocked until it is back or disconnect is called: get_status then has \
         "kill_switch_blocking": true, and that, not the network, is why nothing is reachable. \
         DNS caveat: macOS installs the gateway's DNS as a resolver scoped to the tunnel interface. When another \
@@ -385,12 +417,41 @@ final class MCPServer: ObservableObject {
         the VPN off: only that one request skips it, so use it to test a site directly while every other app \
         stays on the VPN. \
         get_log returns event lines (info and errors) by default; ask for level "debug" for openfortivpn chatter. \
-        get_settings and set_settings read and change the switches (kill switch, failover, Bypass Iranian Websites, apps-only mode and its app list, reconnect, watchdog); unblock_internet lifts a kill switch block; export_settings and import_settings write and read a .fivet backup file (all connections and settings). These protect the user's privacy: change only what they asked for. Lowering protection (kill switch off, apps-only on, Bypass Iranian Websites on, unblock_internet) makes FiveT ask the user in a dialog on the Mac; if they decline, nothing changes. In apps-only mode (V2Ray and Outline) the VPN carries just the chosen apps, which the user starts from FiveT's menu (Open with VPN): the rest of the Mac is not on the VPN, and get_status shows interface "app-proxy".
-        smart_connect picks the best VPN for what the user wants to do (calls, gaming, YouTube, streaming, download, upload, chatbots, developer work, office work, social apps, or any sites they name) by testing every VPN switched on in Smart Connect, and connects it; connect=false only ranks them.
+        get_settings and set_settings read and change the switches (kill switch, Anti Ban, Block Ads and Trackers, Bypass Iranian Websites, Open Some Filtered Sites Directly, Detailed log, which VPNs take part in Smart Connect); set_network_rule says what FiveT does by itself on a network; get_data_usage tells how much data each VPN carried; unblock_internet lifts a kill switch block; export_settings and import_settings write and read a .fivet backup file (all connections and settings). These protect the user's privacy: change only what they asked for. Lowering protection (kill switch off, Anti Ban off, Block Ads and Trackers off, Bypass Iranian Websites on, Open Some Filtered Sites Directly on, unblock_internet) makes FiveT ask the user in a dialog on the Mac; if they decline, nothing changes.
+        smart_connect picks the best VPN for what the user wants to do (calls, gaming, YouTube, streaming, download, upload, chatbots, developer work, office work, social apps, or any sites they name) by testing every VPN switched on in Smart Connect, and connects it; connect=false only ranks them. It also brings up the Forti connections and NetBird switched on under "Company" (never tested or used for the internet).
         Passwords and one-time-code secrets are never returned in a reply: the backup file holds them, encrypted so only FiveT can read it, so export_settings and import_settings always ask the user in a dialog on the Mac first.
         """
 
     private func handle(method: String, params: [String: Any], session: MCPClientSession) throws -> [String: Any] {
+        let meta = params["_meta"] as? [String: Any] ?? [:]
+        guard let named = meta[Self.meta + "protocolVersion"] else {
+            if method == "server/discover" { throw RPCError(-32602, "'_meta' must name the protocol version (\(Self.meta)protocolVersion)") }
+            return try answer(method, params, session, client: session.clientName)
+        }
+        guard let version = named as? String else { throw RPCError(-32602, "\(Self.meta)protocolVersion must be a text") }
+        if Self.supportedVersions.contains(version) { return try answer(method, params, session, client: session.clientName) }
+        guard version == Self.modernVersion else {
+            throw RPCError(-32022, "Unsupported protocol version", data: ["supported": Self.allVersions, "requested": version])
+        }
+        guard meta[Self.meta + "clientCapabilities"] is [String: Any] else { throw RPCError(-32602, "'_meta' must have \(Self.meta)clientCapabilities") }
+        let info = meta[Self.meta + "clientInfo"] as? [String: Any]
+        let client = [info?["name"], info?["version"]].compactMap { $0 as? String }.joined(separator: " ")
+        var reply: [String: Any]
+        switch method {
+        case "initialize", "ping": throw RPCError(-32601, "Method not found: \(method)")   // gone in this version
+        case "server/discover":
+            Log.shared.write("[mcp] discover from \(client) (protocol \(version))", level: .debug)
+            reply = ["supportedVersions": Self.allVersions, "capabilities": ["tools": [:] as [String: Any]], "instructions": Self.instructions]
+        default: reply = try answer(method, params, session, client: client.isEmpty ? "assistant" : client)
+        }
+        reply["resultType"] = "complete"
+        reply["_meta"] = [Self.meta + "serverInfo": Self.serverInfo]
+        // Five minutes: an update of FiveT may bring other tools, and nothing tells this client.
+        if method == "server/discover" || method == "tools/list" { reply["ttlMs"] = 300_000; reply["cacheScope"] = "public" }
+        return reply
+    }
+
+    private func answer(_ method: String, _ params: [String: Any], _ session: MCPClientSession, client: String) throws -> [String: Any] {
         switch method {
         case "initialize":
             let requested = params["protocolVersion"] as? String ?? Self.protocolVersion
@@ -403,7 +464,7 @@ final class MCPServer: ObservableObject {
             return [
                 "protocolVersion": version,
                 "capabilities": ["tools": ["listChanged": true]],
-                "serverInfo": ["name": "fivet", "title": "FiveT VPN", "version": MCPPaths.appVersion],
+                "serverInfo": Self.serverInfo,
                 "instructions": Self.instructions,
             ]
         case "ping":
@@ -413,9 +474,13 @@ final class MCPServer: ObservableObject {
         case "tools/call":
             guard let name = params["name"] as? String else { throw RPCError(-32602, "Missing tool name") }
             let args = params["arguments"] as? [String: Any] ?? [:]
-            let shown = args.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: " ")
-            Log.shared.write("[mcp] \(session.clientName) → \(name) \(shown)")
-            return try MCPTools.call(name, args)
+            let shown = args.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: " ").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            Log.shared.write("[mcp] \(client) → \(name) \(shown)")
+            // A wrong argument goes back as the tool's own answer: assistants read that and try again, a protocol error they do not.
+            do { return try MCPTools.call(name, args) }
+            catch let e as RPCError where e.code == -32602 && MCPTools.definitions.contains(where: { $0["name"] as? String == name }) {
+                return MCPTools.result(["message": e.message], isError: true)
+            }
         default:
             throw RPCError(-32601, "Method not found: \(method)")
         }
@@ -429,19 +494,18 @@ final class MCPServer: ObservableObject {
 enum MCPTools {
     static let definitions: [[String: Any]] = [
         tool("get_status",
-             "Current VPN state (disconnected / connecting / connected / disconnecting), which connection, uptime, progress detail, last error, and once connected the network facts: interface, tunnel IP, DNS servers, search domains, routes pushed by the gateway, the Mac's own interface and address the tunnel runs over (outer_interface / outer_ip; when that address disappears, e.g. on a move to another Wi-Fi network, FiveT reconnects the tunnel, or disconnects it when auto-reconnect is off), and split-DNS state. The top level describes one tunnel (one that is changing state first, else the most recently connected); \"sessions\" lists every tunnel the same way and \"active_connections\" their names. \"kill_switch_blocking\" is true while the kill switch blocks the Mac's internet because a VPN dropped. \"netbird\" is NetBird's state when its app is installed.",
+             "Current VPN state (disconnected / connecting / connected / disconnecting), which connection, uptime, progress detail, last error, and once connected the network facts: interface, tunnel IP, DNS servers, search domains, routes pushed by the gateway, the Mac's own interface and address the tunnel runs over (outer_interface / outer_ip; when that address disappears, e.g. on a move to another Wi-Fi network, FiveT reconnects the tunnel), and split-DNS state. The top level describes one tunnel (one that is changing state first, else the most recently connected); \"sessions\" lists every tunnel the same way and \"active_connections\" their names. \"kill_switch_blocking\" is true while the kill switch blocks the Mac's internet because a VPN dropped. \"netbird\" is NetBird's state when its app is installed.",
              properties: ["exit_ip": ["type": "boolean", "default": false, "description": "true also asks checkip.amazonaws.com twice (an outside request: that service sees the Mac's address): the normal way (\"exit_ip.vpn\", the address through the VPN) and over Wi-Fi/Ethernet around the VPN (\"exit_ip.direct\")."]],
              readOnly: true),
         tool("list_connections",
              "The saved VPN connections: name, gateway, username, one-time-code mode, split-DNS domains, last successful connect time, last error, and each one's state (one Forti connection and one VPN can be connected together; two VPNs cannot). \"netbird\" describes NetBird when its app is installed (connect it with the name \"NetBird\"). Never includes passwords.",
              readOnly: true),
         tool("connect",
-             "Connect to a saved VPN connection by name, or to NetBird with the name \"NetBird\" (when its app is installed; FiveT types its SSO login if needed, and other VPNs stay up). One VPN (OpenVPN, V2Ray, Outline) is up at a time: another VPN that is up is disconnected first; Forti connections are not touched. Idempotent: if that connection is already up it returns outcome \"already_connected\" with the uptime and does not reconnect. By default waits until the tunnel is up or the attempt failed and returns the resulting status with network facts. After failed logins to a gateway FiveT stops (one more failure gets the Mac's internet address banned there): it then returns outcome \"login_limit_reached\" without logging in. Never retry that; the user decides, in FiveT's menu.",
+             "Connect to a saved VPN connection by name, or to NetBird with the name \"NetBird\" (when its app is installed; FiveT types its SSO login if needed, and other VPNs stay up). One VPN (OpenVPN, WireGuard, V2Ray, Outline) is up at a time: another VPN that is up is disconnected first; Forti connections are not touched. Idempotent: if that connection is already up it returns outcome \"already_connected\" with the uptime and does not reconnect. By default waits until the tunnel is up or the attempt failed and returns the resulting status with network facts. After failed logins to a gateway FiveT stops (one more failure gets the Mac's internet address banned there): it then returns outcome \"login_limit_reached\" without logging in. Never retry that; the user decides, in FiveT's menu.",
              properties: [
                 "name": ["type": "string", "description": "Connection name as shown by list_connections (case-insensitive; the id also works)."],
                 "timeout_seconds": ["type": "integer", "minimum": 5, "maximum": 300, "default": 60, "description": "How long to wait for the tunnel before returning outcome \"still_connecting\"."],
                 "wait": ["type": "boolean", "default": true, "description": "false returns immediately with outcome \"started\"; poll get_status afterwards."],
-                "company_networks_only": ["type": "boolean", "description": "Forti only: saves the connection's \"Use Forti only for company networks\" switch before connecting (on: when the gateway sends all traffic through the company, only the company's private networks stay on Forti). Applies from this connect; a connection already up keeps its routes until it reconnects."],
              ],
              required: ["name"]),
         tool("smart_connect",
@@ -457,25 +521,40 @@ enum MCPTools {
              properties: [
                 "name": ["type": "string", "description": "Connection name as shown by list_connections (case-insensitive; the id also works). Omit to disconnect all."],
              ]),
-        tool("get_settings",
-             "FiveT's switches as they are now: kill_switch, bypass_iranian_websites, failover (switch to the next VPN when one stays down), apps_only (the VPN carries only the apps in vpn_apps, V2Ray and Outline), vpn_apps (full paths of the chosen apps), auto_reconnect, watchdog, show_name_in_menu_bar.",
+        tool("get_data_usage",
+             "How much data each VPN carried, by day, newest day first, and the total: downloaded and uploaded megabytes. Only totals: FiveT keeps no sites and no times. Its \"note\" says what is not counted. Use it for \"which VPN uses the most?\" or \"how much did I use this week?\".",
+             properties: ["days": ["type": "integer", "minimum": 1, "maximum": DataUse.keepDays, "default": 7, "description": "How many days back, today included."]],
              readOnly: true),
-        tool("set_settings",
-             "Change the switches get_settings lists: only the ones given. These protect the user's privacy (the kill switch, apps-only), so change only what the user asked for, and say what you changed. vpn_apps replaces the whole list; give full paths such as /Applications/Claude.app. Passwords, certificate trust, connections and updates are not available here: the user does those in FiveT. Turning protection on needs nothing; lowering it (kill_switch off, apps_only on, bypass_iranian_websites on) makes FiveT ask the user in a dialog on the Mac, and nothing changes unless they allow it.",
+        tool("get_settings",
+             "FiveT's switches as they are now: kill_switch, anti_ban_claude and anti_ban_chatgpt (Anti Ban: Claude and Claude Code / ChatGPT and Codex reach the internet only through a VPN), block_ads_and_trackers, bypass_iranian_websites, open_filtered_sites_directly (YouTube, Facebook, Reddit and a few more go out without the VPN, so they see the Mac's own address), detailed_log (switches itself off after a day), smart_connect_vpns (which VPNs, and which company connections, take part in Smart Connect and failover), share_vpn (\"off\", \"on\" or what it waits for: other devices on the Wi-Fi use this Mac's VPN; only the user switches it, in Settings → Sharing), failover (always true: a VPN that stays down hands over to the next VPN switched on in Smart Connect), auto_reconnect and watchdog (always true: a VPN that drops or stops answering is reconnected), show_name_in_menu_bar. Also \"network\" (the network the Mac is on, by name) and \"network_rules\" (what FiveT does by itself when the Mac comes to a network; change them with set_network_rule).",
+             readOnly: true),
+        tool("set_network_rule",
+             "What FiveT does by itself when the Mac comes to a network (Wi-Fi or Ethernet): \"at the office no VPN\", \"at home Smart Connect\", \"in the cafe connect Germany\". One rule for each network; it is followed at each arrival, not now, and what the user does by hand afterwards stays. smart_connect: finds and connects the best VPN when none is up. connect: that connection (\"vpn\"). vpn_off: disconnects the internet VPN (Forti stays); only for the network the Mac is on now, and FiveT asks the user first. none: removes the rule. FiveT shows rules nowhere, so tell the user what you set. get_settings lists them.",
              properties: [
-                "kill_switch": ["type": "boolean"], "bypass_iranian_websites": ["type": "boolean"],
-                "bypass_domains": ["type": "array", "items": ["type": "string"], "description": "Domains (and their subdomains) that skip the V2Ray/Outline server like .ir names, e.g. [\"example.com\"]. Replaces the whole list; applies at the next connect."],
+                "action": ["type": "string", "enum": ["smart_connect", "connect", "vpn_off", "none"]],
+                "vpn": ["type": "string", "description": "With action connect: the connection's name as shown by list_connections."],
+                "network": ["type": "string", "description": "The network's name as get_settings shows it. Omit for the network the Mac is on now."],
+                "network_name": ["type": "string", "description": "Gives this network a name the user knows, e.g. \"Office\" (macOS often hides the Wi-Fi name, it is then called \"Network 192.168.1.1\")."],
+             ],
+             required: ["action"]),
+        tool("set_settings",
+             "Change the switches get_settings lists: only the ones given. These protect the user's privacy (the kill switch, Anti Ban), so change only what the user asked for, and say what you changed. Passwords, certificate trust, connections and updates are not available here: the user does those in FiveT. Turning protection on needs nothing; lowering it (kill_switch off, anti_ban_claude or anti_ban_chatgpt off, block_ads_and_trackers off, bypass_iranian_websites on, open_filtered_sites_directly on) makes FiveT ask the user in a dialog on the Mac, and nothing changes unless they allow it.",
+             properties: [
+                "kill_switch": ["type": "boolean"], "anti_ban_claude": ["type": "boolean"], "anti_ban_chatgpt": ["type": "boolean"], "bypass_iranian_websites": ["type": "boolean"],
+                "block_ads_and_trackers": ["type": "boolean", "description": "In WireGuard, V2Ray and Outline connections; applies at the next connect."],
+                "open_filtered_sites_directly": ["type": "boolean", "description": "In WireGuard, V2Ray and Outline connections; applies at the next connect."],
+                "detailed_log": ["type": "boolean", "description": "More lines in the log, for finding a fault; applies at the next connect."],
+                "smart_connect_vpns": ["type": "object", "additionalProperties": ["type": "boolean"], "description": "Which VPNs take part in Smart Connect and failover, by name as get_settings lists them: {\"Germany\": false} takes one out, the others stay as they are. It disconnects nothing."],
+                "bypass_domains": ["type": "array", "items": ["type": "string"], "description": "Domains (and their subdomains) that skip the VPN server like .ir names (WireGuard, V2Ray, Outline), e.g. [\"example.com\"]. Replaces the whole list; applies at the next connect."],
                 "direct_proxy_minutes": ["type": "integer", "minimum": 1, "maximum": 240, "description": "With direct_proxy true: switch the proxy off by itself after this many minutes (also after FiveT restarts), so a crashed test cannot leave it open. Always give it."],
-                "direct_proxy": ["type": "boolean", "description": "Run a local SOCKS5 proxy on 127.0.0.1:1090 whose connections always leave over Wi-Fi/Ethernet, around the VPN (for Lighthouse: --chrome-flags=\"--proxy-server=socks5://127.0.0.1:1090\")."], "failover": ["type": "boolean"],
-                "apps_only": ["type": "boolean", "description": "Switching it restarts a V2Ray or Outline tunnel that is up in the other mode."],
-                "vpn_apps": ["type": "array", "items": ["type": "string"]],
-                "auto_reconnect": ["type": "boolean"], "watchdog": ["type": "boolean"], "show_name_in_menu_bar": ["type": "boolean"],
+                "direct_proxy": ["type": "boolean", "description": "Run a local SOCKS5 proxy on 127.0.0.1:1090 whose connections always leave over Wi-Fi/Ethernet, around the VPN (for Lighthouse: --chrome-flags=\"--proxy-server=socks5://127.0.0.1:1090\")."],
+                "show_name_in_menu_bar": ["type": "boolean"],
              ], destructive: true),
         tool("unblock_internet",
              "Lifts the kill switch block that is holding the Mac's internet shut because a VPN dropped (the same as Unblock Internet in FiveT's menu). Without a VPN the Mac's traffic then goes out unprotected, so use it only when the user asks. FiveT asks the user in a dialog on the Mac first, and nothing is lifted unless they allow it.",
              properties: [:], destructive: true),
         tool("export_settings",
-             "Writes every connection and setting to a .fivet backup file at the given path (the same as Settings → General → Export Settings). The file is encrypted: only FiveT can read it. It holds the connections' passwords and one-time-code secrets, so FiveT always asks the user in a dialog on the Mac first and nothing is written unless they allow it. Never read the file's contents unless the user asked you to. Refuses a path that already exists.",
+             "Writes every connection, setting, SSO code, the NetBird login, network names, Smart Connect results and Max scans to a .fivet backup file at the given path (the same as Settings → General → Export Settings). The file is encrypted: only FiveT can read it. It holds the connections' passwords and one-time-code secrets, so FiveT always asks the user in a dialog on the Mac first and nothing is written unless they allow it. Never read the file's contents unless the user asked you to. Refuses a path that already exists.",
              properties: [
                 "path": ["type": "string", "description": "Full path of the file to create, ending in .fivet, in a folder that exists. Omit it for the default: ~/Desktop/YYYY-MM-DD_FiveT-backup.fivet (today's date, then the backup name)."],
              ], destructive: true),
@@ -563,15 +642,9 @@ enum MCPTools {
             if resolve(raw, in: conns) == nil, isNetBird(raw) {
                 return netbirdConnect(wait: wait, timeout: args["timeout_seconds"] == nil ? 120 : timeout)
             }
-            guard var c = resolve(raw, in: conns) else {
+            guard let c = resolve(raw, in: conns) else {
                 let names = conns.map { "'\($0.name)'" }.joined(separator: ", ")
                 return result(["outcome": "unknown_connection", "message": "No connection called '\(raw)'. Saved connections: \(names)."], isError: true)
-            }
-            if let only = args["company_networks_only"] as? Bool, c.kind == .fortinet, c.companyOnly != only {
-                c.companyOnly = only
-                let id = c.id
-                onMain { ConnectionStore.shared.mutate(id: id) { $0.companyOnly = only } }
-                Log.shared.write("[mcp] \(c.name): company networks only \(only ? "on" : "off")")
             }
             let before = status(for: c.id)
             if let before, before.phase == .connected {
@@ -651,6 +724,7 @@ enum MCPTools {
             }
             let before = currentStatus()
             if before.phase == .idle {
+                onMain { MainActor.assumeIsolated { SmartConnect.shared.stop() } }   // nothing is up, but a Smart Connect try may be waiting: it must not connect later
                 var d = statusDict(before); d["outcome"] = "not_connected"
                 return result(d)
             }
@@ -673,19 +747,57 @@ enum MCPTools {
             // Same JSON in text and structuredContent, like every other tool.
             return result(["lines": entries.map(\.line), "count": entries.count, "level": level.rawValue])
 
+        case "get_data_usage":
+            let days = min(max(intArg(args["days"]) ?? 7, 1), DataUse.keepDays)
+            return result(onMain { VPNManager.shared.countData(); return MainActor.assumeIsolated { DataUseStore.shared.report(days: days) } })
+
         case "get_settings":
             return result(onMain { settingsDict() })
 
-        case "set_settings":
-            var apps: [String]?
-            if let raw = args["vpn_apps"] {
-                guard let list = raw as? [String] else { throw RPCError(-32602, "'vpn_apps' must be a list of app paths") }
-                var isDir: ObjCBool = false
-                for p in list where !(p.hasPrefix("/") && p.hasSuffix(".app") && FileManager.default.fileExists(atPath: p, isDirectory: &isDir) && isDir.boolValue) {
-                    throw RPCError(-32602, "'\(p)' is not an installed app: give its full path, e.g. /Applications/Claude.app")
-                }
-                apps = list
+        case "set_network_rule":
+            guard let what = args["action"] as? String, what == "none" || NetworkRule.Action(rawValue: what) != nil else {
+                throw RPCError(-32602, "'action' must be smart_connect, connect, vpn_off or none")
             }
+            let named = (args["network"] as? String)?.trimmed ?? ""
+            guard let key = onMain({ MainActor.assumeIsolated { named.isEmpty ? NetworkIdentity.shared.current?.key : NetworkRules.shared.key(named: named) } }) else {
+                return result(["outcome": "unknown_network", "message": named.isEmpty ? "The Mac is on no network now." : "FiveT knows no network (or more than one) called '\(named)'. The Mac has to be on it once: then omit 'network'."], isError: true)
+            }
+            var rule: NetworkRule?
+            if let action = NetworkRule.Action(rawValue: what) {
+                rule = NetworkRule(action: action, vpn: nil, network: "")
+                if action == .connect {
+                    guard let raw = args["vpn"] as? String, let c = resolve(raw, in: onMain { ConnectionStore.shared.connections }) else {
+                        throw RPCError(-32602, "'connect' needs 'vpn': the name of a saved connection (see list_connections)")
+                    }
+                    rule?.vpn = c.id
+                }
+            }
+            if rule?.action == .vpnOff {
+                // Only where the Mac is now, and named by what the network itself says: an assistant can rename a network.
+                guard let here = onMain({ MainActor.assumeIsolated { NetworkIdentity.shared.current } }), here.key == key else {
+                    return result(["outcome": "not_here", "message": "vpn_off can be set only for the network the Mac is on now."], isError: true)
+                }
+                guard NetworkRule.certain(key: key) else {
+                    return result(["outcome": "network_not_certain", "message": "macOS does not say which router this is, so FiveT could mistake another network for it. vpn_off is not possible here."], isError: true)
+                }
+                let wifi = here.ssid.isEmpty ? "" : "Wi-Fi \(NetworkRule.plain(here.ssid)), "
+                guard userAllows("turn the VPN off by itself each time this Mac comes to the network it is on now (\(wifi)router \(here.routerIP)), also when the Kill Switch is on") else {
+                    return result(["denied": true, "message": "The user did not allow this in FiveT's dialog. Nothing was changed."], isError: true)
+                }
+                rule?.ssid = here.ssid
+            }
+            return result(onMain { MainActor.assumeIsolated {
+                if let n = (args["network_name"] as? String)?.trimmed, !n.isEmpty { NetworkIdentity.shared.setName(NetworkRule.plain(n), for: key) }
+                let name = NetworkRules.shared.name(key)
+                rule?.network = name
+                NetworkRules.shared.set(rule, for: key)
+                let text = rule.map(NetworkRules.text) ?? "no rule"
+                Log.shared.write("[mcp] network rule for \(name): \(text)")
+                return ["network": name, "rule": text, "network_rules": NetworkRules.shared.described,
+                        "message": rule == nil ? "FiveT does nothing by itself on \(name)." : "Followed from the next time the Mac comes to \(name); nothing changes now."]
+            } })
+
+        case "set_settings":
             var minutes: Int?
             if args["direct_proxy_minutes"] != nil {
                 guard let m = intArg(args["direct_proxy_minutes"]), (1...240).contains(m) else { throw RPCError(-32602, "'direct_proxy_minutes' must be 1 to 240") }
@@ -702,17 +814,23 @@ enum MCPTools {
                 }
                 domains = clean
             }
-            let flags: [(String, ReferenceWritableKeyPath<ConnectionStore, Bool>)] = [
-                ("kill_switch", \.killSwitch), ("bypass_iranian_websites", \.bypassIran), ("failover", \.autoFailover),
-                ("apps_only", \.appsOnly), ("auto_reconnect", \.autoReconnect), ("watchdog", \.watchdog),
-                ("show_name_in_menu_bar", \.showNameInMenuBar), ("direct_proxy", \.directProxy),
-            ]
+            var smart: [(entry: SmartConnect.Entry, on: Bool)] = []
+            if let raw = args["smart_connect_vpns"] {
+                guard let wanted = raw as? [String: Bool] else { throw RPCError(-32602, "'smart_connect_vpns' must give true or false for each VPN's name") }
+                let all = sc { $0.entries + $0.keptEntries }
+                for (name, on) in wanted {
+                    let found = all.filter { $0.name.caseInsensitiveCompare(name.trimmed) == .orderedSame }
+                    guard !found.isEmpty else { throw RPCError(-32602, "Smart Connect has no VPN called '\(name)'. It has: \(all.map { "'\($0.name)'" }.joined(separator: ", ")).") }
+                    smart += found.map { ($0, on) }
+                }
+            }
+            let flags = switches
             var values: [(String, ReferenceWritableKeyPath<ConnectionStore, Bool>, Bool)] = []
             for (key, path) in flags where args[key] != nil {
                 guard let v = args[key] as? Bool else { throw RPCError(-32602, "'\(key)' must be true or false") }
                 values.append((key, path, v))
             }
-            guard !values.isEmpty || apps != nil || domains != nil || minutes != nil else { throw RPCError(-32602, "give at least one setting to change (see get_settings)") }
+            guard !values.isEmpty || domains != nil || minutes != nil || !smart.isEmpty else { throw RPCError(-32602, "give at least one setting to change (see get_settings)") }
             // Lowering protection from outside the app (an assistant, the command line) needs the user's yes,
             // asked by FiveT itself, so a prompt-injected assistant cannot switch it off on its own.
             // What lowers protection, read from the settings as they are at this moment (main thread).
@@ -726,14 +844,8 @@ enum MCPTools {
                     out.append(("direct_proxy_minutes", "keep the local direct proxy (127.0.0.1:1090, skips the VPN) open for \(minutes) minutes"))
                 }
                 return out + values.compactMap { key, path, v in
-                    guard st[keyPath: path] != v else { return nil }
-                    switch (key, v) {
-                    case ("kill_switch", false): return (key, "turn the Kill Switch off")
-                    case ("apps_only", true): return (key, "put only the chosen apps on the VPN (the rest of the Mac stops using it)")
-                    case ("bypass_iranian_websites", true): return (key, "send Iranian websites around the VPN")
-                    case ("direct_proxy", true): return (key, "open a local proxy on 127.0.0.1:1090 whose traffic skips the VPN" + (minutes.map { " for \($0) minutes" } ?? ""))
-                    default: return nil
-                    }
+                    guard st[keyPath: path] != v, let text = whatItLowers(key, v) else { return nil }
+                    return (key, text + (key == "direct_proxy" ? minutes.map { " for \($0) minutes" } ?? "" : ""))
                 }
             }
             let asked = onMain { lowering() }
@@ -750,14 +862,17 @@ enum MCPTools {
                     st[keyPath: path] = v
                     changed.append(key)
                     if key == "kill_switch" { VPNManager.shared.killSwitchChanged() }
-                    if key == "apps_only" { VPNManager.shared.appsModeChanged() }
+                    if key.hasPrefix("anti_ban") { AntiBan.apply() }
                 }
-                if let apps, apps != st.vpnApps { st.vpnApps = apps; changed.append("vpn_apps") }
                 if let minutes {
                     st.directProxyUntil = Date().addingTimeInterval(Double(minutes) * 60)
                     changed.append("direct_proxy_minutes")
                 }
                 if let domains, domains != st.bypassDomains { st.bypassDomains = domains; changed.append("bypass_domains") }
+                for (e, on) in smart where st.smartOff.contains(e.id) == on {
+                    sc { $0.setOn(on, e) }
+                    if !changed.contains("smart_connect_vpns") { changed.append("smart_connect_vpns") }
+                }
                 return changed
             }
             guard let changed = outcome else {
@@ -874,15 +989,46 @@ enum MCPTools {
         return url
     }
 
+    /// The on/off settings set_settings takes and get_settings shows.
+    static let switches: [(String, ReferenceWritableKeyPath<ConnectionStore, Bool>)] = [
+        ("kill_switch", \.killSwitch), ("anti_ban_claude", \.antiBanClaude), ("anti_ban_chatgpt", \.antiBanChatGPT), ("bypass_iranian_websites", \.bypassIran),
+        ("block_ads_and_trackers", \.adBlock), ("open_filtered_sites_directly", \.serverlessSites), ("detailed_log", \.verboseLogging),
+        ("show_name_in_menu_bar", \.showNameInMenuBar), ("direct_proxy", \.directProxy),
+    ]
+
+    /// What setting this switch to `on` takes away, for the dialog that asks the user; nil: nothing, no dialog.
+    static func whatItLowers(_ key: String, _ on: Bool) -> String? {
+        switch (key, on) {
+        case ("kill_switch", false): return "turn the Kill Switch off"
+        case ("anti_ban_claude", false): return "turn Anti Ban off for Claude (Claude could then reach the internet without a VPN)"
+        case ("anti_ban_chatgpt", false): return "turn Anti Ban off for ChatGPT (ChatGPT could then reach the internet without a VPN)"
+        case ("block_ads_and_trackers", false): return "stop blocking ads and trackers"
+        case ("bypass_iranian_websites", true): return "send Iranian websites around the VPN"
+        case ("open_filtered_sites_directly", true): return "open YouTube, Facebook, Reddit and some other filtered sites without the VPN (they then see your own address)"
+        case ("direct_proxy", true): return "open a local proxy on 127.0.0.1:1090 whose traffic skips the VPN"
+        // Alone it records no sites; together with the packet traces it does.
+        case ("detailed_log", true): return ConnectionStore.shared.verbosePackets ? "write the sites you open into FiveT's log" : nil
+        default: return nil
+        }
+    }
+
     /// Call on the main thread.
     private static func settingsDict() -> [String: Any] {
         let st = ConnectionStore.shared
-        return ["kill_switch": st.killSwitch, "bypass_iranian_websites": st.bypassIran, "failover": st.autoFailover,
-                "apps_only": st.appsOnly, "vpn_apps": st.vpnApps, "auto_reconnect": st.autoReconnect,
-                "watchdog": st.watchdog, "show_name_in_menu_bar": st.showNameInMenuBar,
-                "bypass_domains": st.bypassDomains, "direct_proxy": st.directProxy,
+        let smart = sc { s in Dictionary((s.entries + s.keptEntries).map { ($0.name, !st.smartOff.contains($0.id)) }, uniquingKeysWith: { $0 || $1 }) }
+        let share: String
+        switch MainActor.assumeIsolated({ SharedVPN.shared.state }) {   // never its password or QR code
+        case .off: share = "off"
+        case .on: share = "on"
+        case .waiting(let why): share = "waiting: \(why)"
+        }
+        return switches.reduce(into: [:]) { $0[$1.0] = st[keyPath: $1.1] }.merging([
+                "failover": true, "auto_reconnect": true, "watchdog": true,
+                "smart_connect_vpns": smart, "share_vpn": share, "bypass_domains": st.bypassDomains,
+                "network": MainActor.assumeIsolated { NetworkIdentity.shared.current.map { NetworkRules.shared.name($0.key) } } ?? NSNull(),
+                "network_rules": MainActor.assumeIsolated { NetworkRules.shared.described },
                 "direct_proxy_until": st.directProxyUntil.map { MCPJSON.iso.string(from: $0) } ?? NSNull(),
-                "direct_proxy_address": st.directProxy ? "socks5://127.0.0.1:\(DirectProxy.port)" : NSNull()]
+                "direct_proxy_address": st.directProxy ? "socks5://127.0.0.1:\(DirectProxy.port)" : NSNull()]) { $1 }
     }
 
     /// The goal of a `smart_connect` call: a name or words, plus the sites the person named.
@@ -914,7 +1060,7 @@ enum MCPTools {
         sc { $0.start(goal: goal, rankOnly: !apply) }
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if sc({ !$0.running && $0.notice != nil }) { break }
+            if sc({ !$0.running && !$0.looking && $0.notice != nil }) { break }   // `looking`: the full ranking is still coming
             Thread.sleep(forTimeInterval: 0.5)
         }
         return sc { sc in
@@ -924,7 +1070,7 @@ enum MCPTools {
             }
             let names = Dictionary(uniqueKeysWithValues: sc.entries.map { ($0.id, $0) })
             let scored = sc.results.filter { $0.value.failure == nil }.map {
-                (id: $0.key, score: $0.value.score, speed: $0.value.speed, web: $0.value.web, siteFails: $0.value.sitesFailed?.count ?? 0)
+                (id: $0.key, score: $0.value.score, speed: $0.value.speed, web: $0.value.web, siteGap: $0.value.siteGap)
             }
             // Ranked ones first (best first), then the rest by name.
             let order = SmartConnect.rank(scored) + sc.results.keys.filter { id in !SmartConnect.rank(scored).contains(id) }.sorted { (names[$0]?.name ?? "") < (names[$1]?.name ?? "") }
@@ -1156,7 +1302,7 @@ enum MCPTools {
         return [
             "id": c.id.uuidString,
             "name": c.name,
-            "type": c.isV2Ray ? "v2ray" : c.isOpenVPN ? "openvpn" : "fortigate",
+            "type": V2RayConfig.isWireGuard(c.v2rayOutbound) && !c.isSubscription ? "wireguard" : c.isV2Ray ? "v2ray" : c.isOpenVPN ? "openvpn" : "fortigate",
             "gateway": c.gatewayDescription,
             "username": c.username,
             "one_time_code": c.otpMode.rawValue,
@@ -1165,7 +1311,6 @@ enum MCPTools {
             // Review New Certificate…); no tool can trust it.
             "certificate_review_needed": c.hasPendingReview,
             "dns_domains": c.dnsDomainList,
-            "company_networks_only": c.kind == .fortinet && c.companyOnly,
             // Failed logins in a row to this connection's gateway. At login_limit_reached FiveT logs
             // in only when the user clicks the connection and confirms: one more failure gets the
             // Mac's internet address banned at the gateway.
@@ -1194,8 +1339,8 @@ enum MCPTools {
 
 enum NetTools {
     /// Ask one DNS server directly, like nslookup does, bypassing the system resolver.
-    static func query(host: String, server: String) -> (addresses: [String], error: String?) {
-        let r = Setup.run("/usr/bin/dig", ["+short", "+time=2", "+tries=1", "@" + server, host, "A"])
+    static func query(host: String, server: String, seconds: Int = 2) -> (addresses: [String], error: String?) {
+        let r = Setup.run("/usr/bin/dig", digArguments(host: host, server: server, seconds: seconds))
         let lines = r.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         let addrs = lines.filter { isIPv4($0) }
         if r.status != 0 {
@@ -1203,6 +1348,13 @@ enum NetTools {
             return ([], msg)
         }
         return (addrs, addrs.isEmpty ? "no A record" : nil)
+    }
+
+    /// The VPN's own DNS (Xray) is asked like smart DNS asks it: from a port of its own, and with time for a silent router
+    /// before the VPN's answer. At 2 s a working Iranian name was reported as timed out (report 44).
+    static func digArguments(host: String, server: String, seconds: Int) -> [String] {
+        let port = SmartDNS.sourcePort(for: server)
+        return ["+short", "+time=\(port == 0 ? seconds : max(seconds, 5))", "+tries=1", "@" + server] + (port == 0 ? [] : ["-b", "0.0.0.0#\(port)"]) + [host, "A"]
     }
 
     /// The system resolver (getaddrinfo), which is what curl, Python and apps use.
@@ -1430,7 +1582,7 @@ enum MCPSocket {
             if fd < 0 {
                 if alreadyRunning {
                     warn("FiveT is running but not answering. Either it is an older version "
-                         + "(quit it from the shield menu and open it again) or \"Let AI assistants control FiveT\" "
+                         + "(quit it from its menu bar menu and open it again) or \"Let AI assistants control FiveT\" "
                          + "is off in FiveT → Settings → General → MCP.")
                 } else {
                     warn("could not start FiveT.app (expected socket at \(path)). Open FiveT once by hand, then try again.")
@@ -1577,15 +1729,15 @@ enum FiveTCLI {
           status                      current state, tunnel interface, DNS, routes
           list                        saved connections
           connect <name>              connect (a VPN replaces the VPN that is up; Forti stays; waits; idempotent)
-              [--timeout N] [--no-wait] [--company-only on|off]
+              [--timeout N] [--no-wait]
           disconnect [name]           disconnect one connection, or all of them
           log [--lines N] [--level error|info|debug] [--connection NAME]
               [--since ISO-TIME] [--grep TEXT]
           resolve <host>              resolve via the tunnel DNS and the system resolver
           check <host> [port]         DNS + route + TCP connect diagnosis (default port 443)
           diagnostics                 full diagnostics text
-          settings                    the switches (kill switch, failover, apps only, …)
-          set <setting> <on|off>      change one switch; "set vpn_apps <path>,<path>" or "set vpn_apps none" for the app list
+          settings                    the switches (kill switch, Anti Ban, ad blocker, …)
+          set <setting> <on|off>      change one switch
           unblock                     lift a kill switch block
           export [file.fivet]         save all connections and settings to an encrypted backup file, by default
                                       ~/Desktop/YYYY-MM-DD_FiveT-backup.fivet (FiveT asks you first)
@@ -1615,10 +1767,6 @@ enum FiveTCLI {
                 tool = "connect"; params["name"] = name
                 if let t = option("--timeout", in: args) { params["timeout_seconds"] = Int(t) ?? 60 }
                 if args.contains("--no-wait") { params["wait"] = false }
-                if let v = option("--company-only", in: args) {
-                    guard v == "on" || v == "off" else { throw RPCError(2, "--company-only takes on or off") }
-                    params["company_networks_only"] = v == "on"
-                }
             case "disconnect", "down":
                 tool = "disconnect"
                 if let name = args.first, !name.hasPrefix("--") { params["name"] = name }
@@ -1642,9 +1790,7 @@ enum FiveTCLI {
             case "set":
                 guard args.count >= 2 else { throw RPCError(2, "set needs a setting and a value, e.g. set kill_switch on") }
                 tool = "set_settings"
-                if args[0] == "vpn_apps" {
-                    params["vpn_apps"] = args[1] == "none" ? [] : args[1].split(separator: ",").map(String.init)
-                } else if ["on", "true", "yes"].contains(args[1]) { params[args[0]] = true }
+                if ["on", "true", "yes"].contains(args[1]) { params[args[0]] = true }
                 else if ["off", "false", "no"].contains(args[1]) { params[args[0]] = false }
                 else { throw RPCError(2, "the value must be on or off") }
             case "unblock": tool = "unblock_internet"
@@ -1691,6 +1837,7 @@ enum FiveTCLI {
         let res = reply["result"] as? [String: Any] ?? [:]
         let isError = (res["isError"] as? Bool) ?? false
         let payload = res["structuredContent"] as? [String: Any]
+        if isError, payload?.count == 1, let why = payload?["message"] as? String { MCPSocket.warn(why); return 1 }   // a wrong argument
         let text = ((res["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
         if json {
             print(payload.map { MCPJSON.pretty($0) } ?? text)

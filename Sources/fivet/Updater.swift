@@ -344,6 +344,19 @@ final class Updater: NSObject, ObservableObject {
 
     /// Puts the unpacked app where this one is. RENAME_SWAP exchanges the two in one step, so there
     /// is never a moment without a FiveT.app, not even if the Mac shuts down right then.
+
+    /// Notes the tunnels that are up, for the next launch to bring back (AppDelegate, "resumeAfterUpdate"): an update,
+    /// or FiveT replaced in /Applications (`pkill` sends SIGTERM: a Forti tunnel stayed down after each beta install, 2026-12-18).
+    /// One VPN at a time: of the non-Forti tunnels only the newest comes back; Forti ones all do. Main thread.
+    static func rememberTunnelsForRelaunch() {
+        // A test copy shares FiveT's settings domain: its connections are not the user's.
+        guard ProcessInfo.processInfo.environment["FIVET_DATA_DIR"] == nil else { return }
+        let ids = VPNManager.shared.sessions.filter { $0.phase == .connected }.compactMap(\.connectionID)
+        let store = ConnectionStore.shared
+        let forti = ids.filter { store.connection(id: $0)?.kind == .fortinet }
+        let up = forti + ids.filter { store.connection(id: $0)?.kind != .fortinet }.suffix(1)
+        if !up.isEmpty { UserDefaults.standard.set(up.map(\.uuidString), forKey: "resumeAfterUpdate") }
+    }
     private func swap(in app: URL, release: Release, relaunch: Bool) {
         let fm = FileManager.default
         let target = Bundle.main.bundleURL
@@ -364,14 +377,7 @@ final class Updater: NSObject, ObservableObject {
                          + (relaunch ? "relaunching" : "it starts next time"))
         guard relaunch else { return }
         // Quitting disconnects the tunnels: note which were up so the new version brings them back.
-        // One VPN at a time: of the non-Forti tunnels only the newest comes back; Forti ones all do.
-        let up: [UUID] = DispatchQueue.main.sync {
-            let ids = VPNManager.shared.sessions.filter { $0.phase == .connected }.compactMap(\.connectionID)
-            let store = ConnectionStore.shared
-            let forti = ids.filter { store.connection(id: $0)?.kind == .fortinet }
-            return forti + ids.filter { store.connection(id: $0)?.kind != .fortinet }.suffix(1)
-        }
-        if !up.isEmpty { UserDefaults.standard.set(up.map(\.uuidString), forKey: "resumeAfterUpdate") }
+        DispatchQueue.main.sync { Self.rememberTunnelsForRelaunch() }
 
         // Relaunch once this process has gone (quitting disconnects the VPN cleanly first).
         // FIVET_SOCKET / FIVET_UPDATE_URL / FIVET_DATA_DIR are passed along so a test copy stays a

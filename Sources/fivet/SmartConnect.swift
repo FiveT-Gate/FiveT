@@ -6,8 +6,9 @@ import CryptoKit
 /// the Mac's connection, then connects the best one, each the way it is set to connect (a saved connection as it is;
 /// a built-in service with the place and protocol of its panel). The score is a web page and a download, like the
 /// scans of Windscribe. It is quick: a score under 15 minutes old is used as it is, and otherwise one fast round
-/// (a page and the sites the person needs, all VPNs at once) and a 2 s download for the best two. While a VPN is up,
-/// a quiet re-check keeps the scores fresh; it never connects or disconnects anything. Forti is not part of it: that
+/// (a page and the sites the person needs, all VPNs at once) and a download (2 s, 4 MB at most) for the best two. While a VPN is up,
+/// a quiet re-check keeps the scores fresh; it never connects or disconnects anything. With no VPN up, on a network it
+/// has scores of, it connects the best remembered VPN first and tests the others after (knowledge/connect-first.md). Forti is not part of it: that
 /// is the company's network.
 @MainActor
 final class SmartConnect: ObservableObject {
@@ -20,7 +21,7 @@ final class SmartConnect: ObservableObject {
         let id: UUID
         let name: String
         let builtIn: Bool
-        /// Why it cannot take part ("Not installed"); nil when it can.
+        /// Why it cannot take part ("Signed out"); nil when it can.
         let unavailable: String?
     }
 
@@ -54,12 +55,18 @@ final class SmartConnect: ObservableObject {
         var sitesFailed: [String]?
         /// The site list that `sitesFailed` is of: a changed list makes a kept score count as old.
         var sitesTested: [String]?
+        /// How far it is from opening them all; what ranks VPNs before their score does.
+        var siteGap: Int { SmartConnect.siteGap(missed: sitesFailed?.count ?? 0, of: sitesTested?.count) }
     }
 
     /// Sites a VPN has to open, checked in the first, quick round. Fixed, not a setting, and not shown to the user.
     /// A VPN that cannot open one is tried after the ones that can; a new list makes kept scores count as old.
-    nonisolated static let requiredSites = ["youtube.com", "x.com", "instagram.com", "telegram.org", "chatgpt.com", "whatsapp.com", "claude.ai"]
+    /// youtu.be is there for youtube.com: a line that cuts YouTube by name let youtube.com through on one of its eight
+    /// addresses, so one try each said "open" (report 39, 2026-12-27). youtu.be never got through.
+    nonisolated static let requiredSites = ["youtube.com", "youtu.be", "x.com", "instagram.com", "telegram.org", "chatgpt.com", "whatsapp.com", "claude.ai"]
 
+    /// The note of a kept score: for assistants, not shown in the list (user decision 2026-12-24).
+    static let earlier = "Measured earlier"
     /// A score this young is used without a new check.
     static let freshFor: TimeInterval = 15 * 60
     /// The VPN that is up stays unless another one scores at least this many points more.
@@ -84,10 +91,15 @@ final class SmartConnect: ObservableObject {
     private(set) var goal = SmartGoal.general
     /// Only ranks the VPNs for the goal: nothing is connected or disconnected.
     private var rankOnly = false
+    /// Started by a retry, with nobody at the Mac: its connects ask no questions (a login limit, a certificate).
+    private var background = false
     /// How the last run ended: connected, kept, ranked, stopped or failed.
     private(set) var outcomeName = ""
 
     private var task: Task<Void, Never>?
+    /// The VPNs are being tested after a first connect from memory. Not a run: a VPN that ends still fails over.
+    private(set) var looking = false
+    private var lookTask: Task<Void, Never>?
     /// This run has started connecting something: from then on the VPN from before may be down, or going down.
     private var changed = false
     /// The kill switch was already blocking the internet when this run began: it still does when the run finds nothing.
@@ -102,15 +114,16 @@ final class SmartConnect: ObservableObject {
 
     // MARK: The list
 
-    /// My VPNs (OpenVPN, V2Ray, Outline), then the built-in services. Not NetBird: FiveT cannot tell whether it
-    /// carries the internet or only its own network, so its "score" was the bare line's, and a run that found no
-    /// VPN ended on it with the kill switch lifted. Smart Connect leaves it as it is, up or down.
+    /// The VPNs Smart Connect tests and picks from: My VPNs (OpenVPN, V2Ray, Outline), then the built-in services.
+    /// Not Forti or NetBird (see `keptEntries`): FiveT cannot tell whether they carry the internet or only a company
+    /// network, so their "score" was the bare line's, and a run that found no VPN ended on NetBird with the kill switch lifted.
     var entries: [Entry] {
         let saved = store.connections.filter(\.isOtherVPN).map { Entry(id: $0.id, name: $0.name, builtIn: false, unavailable: nil) }
-        let built = WindscribeMax.all.map { m -> Entry in
+        // A service whose app is not on this Mac is not listed at all (user decision 2026-12-20).
+        let built = WindscribeMax.all.compactMap { m -> Entry? in
             let why: String?
             switch m.backend.installState() {
-            case .notInstalled: why = "Not installed"
+            case .notInstalled: return nil
             case .noCLI: why = "Needs its command line"
             case .ready: why = m.status?.isLoggedIn == false ? "Signed out" : nil
             }
@@ -119,7 +132,34 @@ final class SmartConnect: ObservableObject {
         return saved + built
     }
 
+    /// Kept connected (user decision 2026-12-17): the Forti connections and NetBird switched on here are brought up
+    /// next to the VPN a run picks. They are never tested or picked, so no extra logins and no kill-switch hole.
+    var keptEntries: [Entry] {
+        let forti = store.connections.filter { !$0.isOtherVPN }.map { Entry(id: $0.id, name: $0.name, builtIn: false, unavailable: nil) }
+        let nb = NetBird.shared
+        guard nb.installed else { return forti }
+        return forti + [Entry(id: NetBird.rowID, name: "NetBird", builtIn: true, unavailable: nb.state?.needsLogin == true ? "Signed out" : nil)]
+    }
+
     func isOn(_ e: Entry) -> Bool { e.unavailable == nil && !store.smartOff.contains(e.id) }
+
+    /// Brings up the kept connections that are switched on and not up. `connect` does nothing for one that is
+    /// connecting or up; a background run asks no questions (a login limit then just fails, see LoginGuard).
+    private func bringUpKept() {
+        for e in keptEntries where isOn(e) {
+            if e.id == NetBird.rowID {
+                let nb = NetBird.shared
+                if nb.busy == nil, nb.state?.connected != true, nb.state?.connecting != true { nb.connect() }
+            } else if let c = store.connection(id: e.id) {
+                // Its last login was refused: only the user's own click tries again (the gateway bans after 3).
+                if let at = c.loginFailedAt {
+                    Diag.event("smart.kept.skip", ["name": c.name, "loginFailedAt": Log.formatter.string(from: at)])
+                    continue
+                }
+                vpn.connect(c, byUser: !background)
+            }
+        }
+    }
 
     func setOn(_ on: Bool, _ e: Entry) {
         if on { store.smartOff.remove(e.id) } else { store.smartOff.insert(e.id) }
@@ -129,8 +169,11 @@ final class SmartConnect: ObservableObject {
     // MARK: Running
 
     /// Starts a run (after the helper is set up, on a Mac that is not yet).
-    func start(goal: SmartGoal = .general, rankOnly: Bool = false) {
+    func start(goal: SmartGoal = .general, rankOnly: Bool = false, background: Bool = false, from: String = #fileID) {
         guard !running else { return }
+        endLook()
+        startedFrom = from
+        self.background = background
         notice = nil   // a caller that waits (the MCP tool) knows the run is over when this is set again
         self.goal = goal
         self.rankOnly = rankOnly
@@ -140,16 +183,28 @@ final class SmartConnect: ObservableObject {
                                    failed: { [weak self] in self?.tell("FiveT is not set up yet. Open Settings → General.", error: true) })
     }
 
-    func stop() {
+    func stop(from: String = #fileID, line: Int = #line) {
+        Diag.event("smart.stop", ["from": "\(from):\(line)", "running": running, "retryPending": retryPending])
+        cancelRetry()
         guard running else { return }
         step = "Stopping…"
         task?.cancel()
     }
 
+    /// The person disconnected a VPN, or everything, while a run was on: it ends, and does not bring back the VPN from before.
+    func stopForUser(from: String = #fileID, line: Int = #line) {
+        dropped = running
+        stop(from: from, line: line)
+    }
+    private var dropped = false
+
     /// Asks the built-in services for their state now. What FiveT last heard may be old: they are only asked
     /// while their panel is in front, and their own apps connect and disconnect them too.
     private func refreshBuiltIn() async {
-        for m in WindscribeMax.all { await m.refresh() }
+        await withTaskGroup(of: Void.self) { group in   // at once: a click waits for this
+            for m in WindscribeMax.all { group.addTask { await m.refresh() } }
+            group.addTask { await NetBird.shared.refresh() }   // for the kept list: up already, or signed out
+        }
     }
 
     /// A subscription's server list may be old: it is fetched again before its servers are checked. A failed
@@ -168,32 +223,54 @@ final class SmartConnect: ObservableObject {
         }
     }
 
-    private func begin() {
+    /// The file that asked for the run (the menu, the Smart Connect panel, MCP, the background check): for the beta's log.
+    private var startedFrom = ""
+
+    /// `second`: the VPN of a first connect, now that the others were tested (see `look`): only the choice is left, and a
+    /// switch away from it if one is due.
+    private func begin(second: UUID? = nil) {
         guard !running, entries.contains(where: isOn) else { return }
+        retryTimer?.invalidate(); retryTimer = nil
+        repairTask?.cancel(); repairTask = nil
         running = true
-        results = [:]
-        winner = nil
+        if second != nil { (startedFrom, background) = (#fileID, true) } else { results = [:]; winner = nil; firstLogin = nil }   // nobody asked for the switch: no questions
+        let began = Date()
+        dropped = false
         notice = nil
         noticeConnection = nil
         changed = false
         outcomeName = ""
         blockedAtStart = vpn.killSwitchActive
+        Diag.event("smart.start", ["goal": goal.name, "rankOnly": rankOnly, "blocked": blockedAtStart, "retryRound": retryRound,
+                                     "background": background, "second": second != nil, "from": startedFrom])
         task = Task {
             await self.refreshBuiltIn()
+            if self.vpn.killSwitchActive { self.blockedAtStart = true }   // a VPN dropped just now: that block is not this run's to lift
             let list = self.entries.filter(self.isOn)
-            await self.updateSubscriptions(list)
-            let before = self.upNow()
-            let outcome = await self.run(list)
-            let cancelled = Task.isCancelled
+            let first = second != nil ? nil : await self.connectFirst(list, began: began)
+            if first == nil, second == nil { await self.updateSubscriptions(list) }
+            let before = first == nil ? self.upNow() : nil
+            var outcome: Outcome
+            if let first { outcome = first } else { outcome = await self.run(list, tested: second) }
+            // The test found no VPN that answers, the one that is up included, and nothing was changed: it carried a
+            // page a moment ago, so it stays, and the watchdog judges it.
+            if second != nil, !self.changed, case .nothing = outcome, let before { self.winner = before.id; outcome = .kept(before.name) }
+            let result = outcome, cancelled = Task.isCancelled
             // A cancelled task's own commands are cut short, so putting things back runs in a task of its own.
             await Task { @MainActor in
-                switch outcome {
+                switch result {
+                case .connected(let name, _) where first != nil:
+                    self.outcomeName = "connected"
+                    self.tell("Connected to \(name).", connection: self.winner)   // its score is from an earlier day
                 case .connected(let name, let m):
                     self.outcomeName = "connected"
-                    self.tell("Connected to \(name)" + (m.score.map { ": score \($0)" } ?? "") + (m.speed.map { String(format: " · %.0f Mbit/s", $0) } ?? "") + ".", connection: self.winner)
+                    self.tell((second != nil && second != self.winner ? "Switched to \(name), which tested better" : "Connected to \(name)") + (m.score.map { ": score \($0)" } ?? "") + (m.speed.map { String(format: " · %.0f Mbit/s", $0) } ?? "") + ".", connection: self.winner)
                 case .ranked(let name):
                     self.outcomeName = "ranked"
                     self.tell("Best for \(self.goal.name): \(name). Nothing changed.", connection: nil)
+                case .kept(let name) where second != nil:
+                    self.outcomeName = "connected"
+                    self.tell("Connected to \(name)" + (self.winner.flatMap { self.results[$0]?.score }.map { ": score \($0)" } ?? "") + ".", connection: self.winner)
                 case .kept(let name):
                     self.outcomeName = "kept"
                     self.tell("\(name) is already the best one. Nothing changed.", connection: self.winner)
@@ -204,18 +281,158 @@ final class SmartConnect: ObservableObject {
                     self.outcomeName = "failed"
                     await self.putBack(before)
                     // Said only when it is true: the VPN from before may not have come back up.
-                    let back = before.map { self.isUp($0) ? " Back to \($0.name)." : " \($0.name) did not come back up either." } ?? ""
+                    let back = self.dropped ? "" : before.map { self.isUp($0) ? " Back to \($0.name)." : " \($0.name) did not come back up either." } ?? ""
                     // Said too: a block that stays (see putBack) is why nothing loads, and the menu's Unblock Internet ends it.
                     let blocked = self.vpn.killSwitchActive ? " The kill switch is blocking the internet." : ""
                     let none = list.isEmpty ? "Switch on at least one VPN." : "None of the \(list.count) VPNs could be \(self.rankOnly ? "checked" : "connected")."
-                    self.tell((cancelled ? "Stopped." : none) + back + blocked, error: !cancelled)
+                    let ended = cancelled || self.dropped   // `dropped` may be from while the VPN from before was coming back
+                    let again = ended ? "" : self.scheduleRetry()
+                    self.tell((ended ? "Stopped." : none) + back + blocked + again, error: !ended)
                 }
+                if !self.rankOnly && !cancelled && second == nil { self.bringUpKept() }
+                if self.outcomeName != "failed" { self.retryRound = 0 }
+                Diag.event("smart.end", ["outcome": self.outcomeName, "first": first != nil, "second": second != nil, "switched": second != nil && self.outcomeName == "connected" && self.winner != second, "winner": self.winner.flatMap { id in list.first { $0.id == id }?.name } ?? "",
+                                         "notice": self.notice ?? "",
+                                         // Sites that opened, of those tried: does it still pick one that opens fewer than half while another opens more?
+                                         "sites": Self.byName(self.results.compactMap { id, m in
+                                             m.failure != nil ? nil : m.sitesTested.map { (list.first { $0.id == id }?.name ?? id.uuidString, [$0.count - (m.sitesFailed?.count ?? 0), $0.count]) } }),
+                                         // Which ones did not (only the built-in list: sites the person names stay out of Diag).
+                                         "closed": Self.byName(self.results.compactMap { id, m in
+                                             let closed = (m.failure == nil ? m.sitesFailed ?? [] : []).filter(Self.requiredSites.contains)
+                                             return closed.isEmpty ? nil : (list.first { $0.id == id }?.name ?? id.uuidString, closed) }),
+                                         "results": Self.byName(self.results.map { id, m in
+                                             (list.first { $0.id == id }?.name ?? id.uuidString,
+                                              m.failure ?? "score \(m.score ?? -1) web \(Int(m.web ?? -1)) ms") })])
             }.value
             self.running = false
             self.testing = nil
             self.step = ""
             self.task = nil
+            if let first, case .connected = first, !cancelled, let id = self.winner { self.look(after: id) }
+            else if !cancelled, self.outcomeName == "connected" || self.outcomeName == "kept" { self.repairSoon(self.results.filter { $0.value.failure != nil }.map(\.key)) }
         }
+    }
+
+    // MARK: Connect first, test after
+
+    /// One VPN's score remembered on this network, as the first pick reads it.
+    typealias Remembered = (id: UUID, score: Int?, speed: Double?, web: Double?, siteGap: Int, at: Date?)
+
+    /// The VPNs to try before any test: the best remembered ones, two at most (one of the two was a good choice in 34 of
+    /// 35 replayed runs). A score over 7 days old, or marked old because its VPN did not answer, does not count.
+    nonisolated static func firstPicks(_ all: [Remembered], now: Date) -> [UUID] {
+        let known = all.filter { m in m.at.map { now.timeIntervalSince($0) < 7 * 86_400 } ?? false }
+        return Array(rank(known.map { ($0.id, $0.score, $0.speed, $0.web, $0.siteGap) }).prefix(2))
+    }
+
+    /// An OpenVPN connect is a login, so it is a first pick only when that needs nobody (no one-time code) and the
+    /// server took the last one, and only once per click: it ends the list.
+    nonisolated static func withOneLogin(_ picks: [UUID], kind: (UUID) -> PickKind) -> [UUID] {
+        var out: [UUID] = []
+        for id in picks {
+            switch kind(id) {
+            case .free: out.append(id)
+            case .login: return out + [id]
+            case .never: return out   // it ranks here: today's full run decides, as before
+            }
+        }
+        return out
+    }
+    enum PickKind { case free, login, never }
+
+    private func pickKind(_ id: UUID) -> PickKind {
+        guard let c = store.connection(id: id) else { return .never }
+        if c.isV2Ray { return .free }
+        return c.isOpenVPN && !c.usesTOTP && c.loginFailedAt == nil && c.lastError == nil ? .login : .never
+    }
+    /// The OpenVPN that was a first pick of this click and did not work.
+    private var firstLogin: (id: UUID, asked: Date, failure: String)?
+
+    /// Did that try use up the click's one login? Not when its server never answered: no password was sent then, and it
+    /// stays a choice. It was taken out all the same, and a VPN that opened none of the sites won (2026-12-26 14:46).
+    nonisolated static func loginSpent(sent: Date?, asked: Date) -> Bool { sent.map { $0 >= asked } ?? false }
+    private func loginSpent(_ f: (id: UUID, asked: Date, failure: String)) -> Bool { Self.loginSpent(sent: vpn.loginSentAt[f.id], asked: f.asked) }
+
+    /// With no VPN up, on a network with remembered scores: connects the best one without testing any. nil: not
+    /// possible or none worked, nothing is up, and the run tests them all first.
+    private func connectFirst(_ list: [Entry], began: Date) async -> Outcome? {
+        let off = UserDefaults.standard.bool(forKey: "smartTestFirst") || UserDefaults.standard.bool(forKey: "smartClassic")
+        guard goal.isGeneral, !rankOnly, !off, retryRound == 0, upNow() == nil, NetworkIdentity.shared.current != nil else { return nil }
+        if Task.isCancelled { return .untouched }
+        let points = SmartLearner.acts ? SmartLearner.shared.points(list.map(\.id)) : [:]
+        let picks = Self.withOneLogin(Self.firstPicks(list.filter { !$0.builtIn }.compactMap { e in
+            remembered[key(e)].map { m in (e.id, m.score.map { max(0, $0 - (points[e.id] ?? 0)) }, m.speed, m.web, m.siteGap, m.at) }
+        }, now: Date()), kind: pickKind)
+        for (i, id) in picks.enumerated() {
+            guard let e = list.first(where: { $0.id == id }) else { continue }
+            let k = key(e), m = remembered[k] ?? Measure()
+            (winner, testing, changed) = (id, id, true)
+            step = "Connecting to \(e.name)…"
+            let login = store.connection(id: id)?.isOpenVPN == true
+            let asked = Date()
+            var (ok, failure) = await connect(e, within: login ? 20 : 8)   // the slowest tenth of the V2Ray connects took 5.6 s
+            if ok, !Task.isCancelled {
+                step = "Checking \(e.name)…"
+                if splitOnly(id) { (ok, failure) = (false, "Carries only its own network, not the internet") }
+                else if !(await answers(e)) { (ok, failure) = (false, "Connected, but no traffic comes through") }
+            }
+            if login, !ok { firstLogin = (id, asked, failure ?? "Did not connect") }
+            if Task.isCancelled { return .nothing }
+            Diag.event("smart.first", ["name": e.name, "login": login, "sent": login && Self.loginSpent(sent: vpn.loginSentAt[id], asked: asked), "ok": ok, "try": i + 1, "seconds": Date().timeIntervalSince(began), "score": m.score ?? -1,
+                                       "hoursOld": m.at.map { Date().timeIntervalSince($0) / 3600 } ?? -1, "failure": failure ?? ""])
+            if ok {
+                results[id] = m
+                return .connected(e.name, m)
+            }
+            stale(k)   // the full test that follows must not take its old score for a fresh one
+        }
+        (winner, testing) = (nil, nil)
+        guard changed else { return nil }
+        // As it was before the click: nothing up, and the internet blocked only if it was.
+        vpn.stopOtherVPNs(keepBlock: blockedAtStart)
+        if !blockedAtStart { vpn.releaseKillSwitch() }   // a pick that ended by itself left no session to release it
+        for _ in 0..<12 where !Task.isCancelled && picks.contains(where: { vpn.status(for: $0) != nil }) { try? await Task.sleep(nanoseconds: 250_000_000) }
+        changed = false
+        return nil
+    }
+
+    /// Does a web page come through the VPN picked from memory? Two short tries: `carries` may take half a minute,
+    /// and here a wrong no costs only the full test.
+    private func answers(_ e: Entry) async -> Bool {
+        for i in 0..<2 {
+            if i > 0 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+            if Task.isCancelled { return false }
+            if await WindscribeCLI.webResponse(socksPort: vpn.appProxyPort(for: e.id), tries: 1, maxSeconds: 3) < WindscribeCLI.webFailedMs { return true }
+        }
+        return false
+    }
+
+    /// Tests the VPNs now that `id` is up, then lets a run choose (it switches only to a clearly better one). No switch
+    /// when the person or FiveT changed the VPN meanwhile, on another network, or after a minute: they are working by then.
+    private func look(after id: UUID) {
+        looking = true
+        let network = NetworkIdentity.shared.current?.key, began = Date()
+        lookTask = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)   // a fresh tunnel is slow for a moment
+            let list = self.entries.filter(self.isOn)
+            if !Task.isCancelled { await self.updateSubscriptions(list) }
+            if !Task.isCancelled {
+                self.measuredNow = []
+                await self.gather(list)
+            }
+            if Task.isCancelled { return }   // endLook has cleaned up, and a new run may own the state by now
+            self.endLook()
+            let seconds = Date().timeIntervalSince(began)
+            let choose = !self.running && self.isUp(id) && NetworkIdentity.shared.current?.key == network && seconds < 60 && !WindscribeMax.scanActive
+            Diag.event("smart.second", ["seconds": seconds, "tested": self.measuredNow.count, "choose": choose])
+            if choose { self.begin(second: id) }
+        }
+    }
+
+    private func endLook() {
+        guard looking else { return }
+        lookTask?.cancel()
+        (lookTask, looking, testing, step) = (nil, false, nil, "")
     }
 
     /// `untouched`: stopped during the check, before anything was connected or disconnected.
@@ -223,19 +440,42 @@ final class SmartConnect: ObservableObject {
 
     /// First the check, in the background: every VPN gets a score while the Mac's connection stays as it is. Only
     /// then the one change: the best VPN is connected (the next best if it does not come up, and so on).
-    private func run(_ list: [Entry]) async -> Outcome {
-        measuredNow = []
-        await openProbes(list)
-        await gather(list)
+    /// `tested`: the check was done already, with this VPN up (see `look`).
+    private func run(_ list: [Entry], tested: UUID?) async -> Outcome {
+        if tested == nil {
+            measuredNow = []
+            await openProbes(list)
+            await gather(list)
+            // Nothing answered: worth the wait for a repair now, while a block still lets the servers through.
+            if !Task.isCancelled, !results.values.contains(where: { $0.failure == nil }) {
+                step = "Trying again another way…"
+                let fixed = await repair(list.filter { !$0.builtIn }.map(\.id))
+                if !fixed.isEmpty, !Task.isCancelled { await gather(list.filter { fixed.contains($0.id) }) }
+            }
+        }
         vpn.allowThroughBlock([])   // the check is over: only the VPN being connected passes a block again
         probeIPs = [:]
         testing = nil
         if Task.isCancelled { return .untouched }
         // Best score first (a VPN that opens all of the person's sites before one that does not); then the ones
         // nothing is known about yet, in the list's order. A VPN whose check failed is out.
-        let scored = results.filter { $0.value.failure == nil }.map { (id: $0.key, score: $0.value.score, speed: $0.value.speed, web: $0.value.web, siteFails: $0.value.sitesFailed?.count ?? 0) }
-        var order: [Entry] = Self.rank(scored).compactMap { id in list.first { $0.id == id } }
+        // Logged in without success: not a second time. No answer from its server: it may have been a moment, so it stays,
+        // as the last of those that open as many sites.
+        if let f = firstLogin, loginSpent(f) { results[f.id] = Measure(failure: f.failure) }
+        let points = SmartLearner.shared.points(list.map(\.id)), acts = SmartLearner.acts
+        func score(_ id: UUID, history: Bool) -> Int? { results[id]?.score.map { id == firstLogin?.id ? 0 : max(0, $0 - (history ? points[id] ?? 0 : 0)) } }
+        func ranked(history: Bool) -> [UUID] {
+            Self.rank(results.filter { $0.value.failure == nil }.map { (id: $0.key, score: score($0.key, history: history), speed: $0.value.speed, web: $0.value.web, siteGap: $0.value.siteGap) })
+        }
+        let byScore = ranked(history: false), byHistory = ranked(history: true)
+        SmartLearner.shared.compare("smart connect", chosen: (acts ? byHistory : byScore).first, byHistory: byHistory.first, points: points)
+        var order: [Entry] = (acts ? byHistory : byScore).compactMap { id in list.first { $0.id == id } }
         order += list.filter { e in results[e.id]?.failure == nil && !order.contains(e) }
+        if let tested {
+            order = order.filter { e in
+                Self.maySwitch(to: e.id == tested ? .up : e.builtIn ? .builtIn : store.connection(id: e.id)?.isV2Ray == true ? .tested : .openVPN, killSwitch: store.killSwitch)
+            }
+        }
         await refreshBuiltIn()   // the check took a while: "already the best" must be true now
         if rankOnly {
             winner = order.first?.id
@@ -243,13 +483,15 @@ final class SmartConnect: ObservableObject {
         }
         // The VPN that is up stays when the best one is not clearly better: no switch for a few points.
         if let up = upNow(), let first = order.first, first.id != up.id, let m = results[up.id], m.failure == nil,
-           Self.keeps(upScore: m.score, upSiteFails: m.sitesFailed?.count ?? 0,
-                      bestScore: results[first.id]?.score, bestSiteFails: results[first.id]?.sitesFailed?.count ?? 0) {
+           Self.keeps(upScore: score(up.id, history: acts), upSiteGap: m.siteGap,
+                      bestScore: score(first.id, history: acts), bestSiteGap: results[first.id]?.siteGap ?? 0) {
             winner = up.id
             return .kept(up.name)
         }
         for e in order {
-            if Task.isCancelled { return .nothing }
+            if Task.isCancelled { return changed ? .nothing : .untouched }
+            // The person disconnected or picked another VPN since the test: theirs stays.
+            if let tested, !changed, !isUp(tested) { return .untouched }
             winner = e.id
             if isUp(e) { return .kept(e.name) }
             // A score from before may be of a server that has died since: a quick look before the connect.
@@ -265,9 +507,10 @@ final class SmartConnect: ObservableObject {
                     continue
                 }
             }
+            if let tested, !changed, !isUp(tested) { return .untouched }   // again: the look before took a moment
             step = "Connecting to \(e.name)…"
             changed = true
-            var (ok, failure) = await connect(e)
+            var (ok, failure) = await connect(e, within: e.id == firstLogin?.id ? 20 : 60)
             // Up is not enough: a tunnel that carries no web page is a no, and the next one gets its turn. It is
             // left as it is: the next connect switches away from it (blocked in between, with the kill switch on).
             if ok, !Task.isCancelled {
@@ -277,7 +520,7 @@ final class SmartConnect: ObservableObject {
             }
             if Task.isCancelled { return .nothing }
             if ok {
-                if goal.isGeneral { Task { await self.learn(e) } }   // its score as it is now, for the next time (an old one may be of another day)
+                if goal.isGeneral, tested == nil { Task { await self.learn(e) } }   // its score as it is now, for the next time (an old one may be of another day)
                 return .connected(e.name, results[e.id] ?? Measure())
             }
             results[e.id] = Measure(failure: failure ?? "Did not connect")
@@ -286,36 +529,65 @@ final class SmartConnect: ObservableObject {
         return .nothing
     }
 
+    /// The kinds of VPN a second switch meets, and which it may take: nobody asked for it, so no VPN that was not really
+    /// tested (an OpenVPN has only an old score, and connecting is a login) and none that needs the kill switch lifted.
+    enum SwitchKind { case up, tested, builtIn, openVPN }
+    nonisolated static func maySwitch(to kind: SwitchKind, killSwitch: Bool) -> Bool {
+        switch kind {
+        case .up, .tested: return true
+        case .builtIn: return !killSwitch
+        case .openVPN: return false
+        }
+    }
+
     /// The best score; the same score: the faster download, then the quicker web page. nil: no VPN has a score.
     nonisolated static func pick(_ all: [(id: UUID, score: Int?, speed: Double?, web: Double?)]) -> UUID? {
         rank(all.map { ($0.id, $0.score, $0.speed, $0.web, 0) }).first
     }
 
-    /// Every VPN that has a score, best first: the ones that opened all of the person's sites (`siteFails` 0) come
-    /// before the others, then the higher score, the faster download, the quicker web page.
-    nonisolated static func rank(_ all: [(id: UUID, score: Int?, speed: Double?, web: Double?, siteFails: Int)]) -> [UUID] {
+    /// For the log. Two VPNs may have the same name (`Dictionary(uniqueKeysWithValues:)` ends the app then): the second is "name (2)".
+    nonisolated static func byName<V>(_ all: [(String, V)]) -> [String: V] {
+        var out: [String: V] = [:]
+        for (name, v) in all {
+            var key = name, n = 2
+            while out[key] != nil { key = "\(name) (\(n))"; n += 1 }
+            out[key] = v
+        }
+        return out
+    }
+
+    /// 0: every site opened, 1: some did not, 2: more than half did not. Steps and not the count: one slow answer must
+    /// not decide between two VPNs that both miss some. Before 2026-12-24 there was no 2, and a VPN that opened none
+    /// of the sites could win by its score over one that opened five.
+    nonisolated static func siteGap(missed: Int, of tested: Int?) -> Int {
+        missed == 0 ? 0 : missed * 2 > tested ?? .max ? 2 : 1
+    }
+
+    /// Every VPN that has a score, best first: the smaller `siteGap`, then the higher score, the faster download, the
+    /// quicker web page.
+    nonisolated static func rank(_ all: [(id: UUID, score: Int?, speed: Double?, web: Double?, siteGap: Int)]) -> [UUID] {
         all.filter { $0.score != nil }.sorted { a, b in
-            if (a.siteFails == 0) != (b.siteFails == 0) { return a.siteFails == 0 }
+            if a.siteGap != b.siteGap { return a.siteGap < b.siteGap }
             if a.score != b.score { return a.score! > b.score! }
             if (a.speed ?? 0) != (b.speed ?? 0) { return (a.speed ?? 0) > (b.speed ?? 0) }
             return (a.web ?? .infinity) < (b.web ?? .infinity)
         }.map(\.id)
     }
 
-    /// True: the VPN that is up stays. It has a score and the best one is not `margin` points above it, or it opens
-    /// at least as many of the person's sites as the best one and scores higher.
-    nonisolated static func keeps(upScore: Int?, upSiteFails: Int, bestScore: Int?, bestSiteFails: Int) -> Bool {
-        guard let u = upScore, let b = bestScore, upSiteFails <= bestSiteFails else { return false }
+    /// True: the VPN that is up stays. It has a score, its `siteGap` is no bigger than the best one's, and the best one
+    /// is not `margin` points above it.
+    nonisolated static func keeps(upScore: Int?, upSiteGap: Int, bestScore: Int?, bestSiteGap: Int) -> Bool {
+        guard let u = upScore, let b = bestScore, upSiteGap <= bestSiteGap else { return false }
         return b < u + margin
     }
 
     /// The VPNs a failover can go to, best score first: scored ones by score, the others after them in the ring's
-    /// order from `current` on. `current` itself is left out.
-    nonisolated static func failoverOrder(ring: [UUID], from current: UUID, scores: [UUID: Int]) -> [UUID] {
+    /// order from `current` on, and last the `dead` ones, whose server did not answer the last times. `current` itself is left out.
+    nonisolated static func failoverOrder(ring: [UUID], from current: UUID, scores: [UUID: Int], dead: Set<UUID> = []) -> [UUID] {
         guard let i = ring.firstIndex(of: current) else { return [] }
         let after = (1..<max(ring.count, 1)).map { ring[(i + $0) % ring.count] }
         return after.enumerated().sorted { a, b in
-            let (sa, sb) = (scores[a.element] ?? -1, scores[b.element] ?? -1)
+            let (sa, sb) = (scores[a.element] ?? (dead.contains(a.element) ? -2 : -1), scores[b.element] ?? (dead.contains(b.element) ? -2 : -1))
             return sa != sb ? sa > sb : a.offset < b.offset
         }.map(\.element)
     }
@@ -372,13 +644,13 @@ final class SmartConnect: ObservableObject {
         let outbounds = list.filter { !$0.builtIn }.compactMap { store.connection(id: $0.id) }.filter(\.isV2Ray).map(\.v2rayOutbound)
         let given = outbounds.flatMap { V2RayConfig.serverAddresses(of: $0) }.filter { VPNManager.isIPAddress($0) }
         let names = outbounds.flatMap { V2RayConfig.serverNames(of: $0) }
-        probeIPs = await Task.detached { VPNManager.lookUp(names, askNetwork: true) }.value
+        probeIPs = await Task.detached { VPNManager.withRemembered(VPNManager.lookUp(names, askNetwork: true), names: names).found }.value
         vpn.allowThroughBlock(given + probeIPs.values.flatMap { $0 })
     }
     /// The addresses openProbes found for the servers' names: a side Xray uses these, the ones the block lets through.
     private var probeIPs: [String: [String]] = [:]
 
-    /// The slow, thorough check of one VPN (a page and a 4 s download, one VPN after the other).
+    /// The slow, thorough check of one VPN (a page and a short download, one VPN after the other).
     /// Used by `--check-windscribe smart`, and by Smart Connect when the hidden switch `smartClassic` is on.
     private func check(_ e: Entry) async -> Measure {
         let k = key(e)   // now: a measurement belongs to the network it began on
@@ -402,6 +674,7 @@ final class SmartConnect: ObservableObject {
         return out
     }
 
+    private static let noAnswer = "Its server does not answer"
     /// The VPNs measured in this run (the others have a score from before, or none).
     private var measuredNow: Set<UUID> = []
 
@@ -478,6 +751,10 @@ final class SmartConnect: ObservableObject {
         }
         // The ones that were not given a download were measured too: the quick look is as fresh as it gets.
         for a in alive { measuredNow.insert(a.entry.id) }
+        // Silent while another one answered: a failover takes that server last too.
+        if !alive.isEmpty, !vpn.killSwitchActive {
+            for j in jobs where j.connection != nil { SmartLearner.shared.ownStart(j.entry.id, worked: results[j.entry.id]?.failure != Self.noAnswer) }
+        }
         testing = nil
     }
 
@@ -493,6 +770,14 @@ final class SmartConnect: ObservableObject {
             side = s
         }
         let port = side?.port
+        // The VPN that is up: NetBird can carry the test page and the sites around it, and a dead VPN then looked like the
+        // best one (2026-12-22 14:43). Asked twice, as the page below is.
+        if connection == nil, let up = upNow(), store.connection(id: up.id)?.isV2Ray == true, vpn.appProxyPort(for: up.id) == nil {
+            guard await Task.detached(operation: { VPNManager.v2rayCarriesTraffic(timeout: 3) || VPNManager.v2rayCarriesTraffic(timeout: 3) }).value else {
+                return (Measure(failure: "No traffic comes through"), nil)
+            }
+            vpn.answered(up.id)
+        }
         async let checked = Self.checkSites(goal, socksPort: port)
         var web = await WindscribeCLI.webResponse(socksPort: port, tries: 1, maxSeconds: 2)
         // One more try before a server is written off: a single missed page would take a good VPN out of the choice.
@@ -503,7 +788,7 @@ final class SmartConnect: ObservableObject {
         if web >= WindscribeCLI.webFailedMs, !sites.isEmpty, failed.count < sites.count { web = 2000 }
         if web >= WindscribeCLI.webFailedMs {
             if let side { stopSide(side) }
-            return (Measure(failure: connection == nil ? "No traffic comes through" : "Its server does not answer"), nil)
+            return (Measure(failure: connection == nil ? "No traffic comes through" : Self.noAnswer), nil)
         }
         Log.shared.write("Smart Connect: quick check, web \(Int(web)) ms" + (c.exit.map { ", exit \($0.country)" } ?? "")
                          + (failed.isEmpty ? "" : ", not open: " + failed.joined(separator: ", ")))
@@ -557,7 +842,7 @@ final class SmartConnect: ObservableObject {
     private nonisolated static func deepen(_ first: Measure, goal: SmartGoal, port: Int?) async -> Measure {
         var m = first
         if goal.isGeneral {
-            m.speed = await WindscribeCLI.downloadSpeed(socksPort: port, seconds: goal.seconds)
+            m.speed = await WindscribeCLI.downloadSpeed(socksPort: port, seconds: goal.seconds, maxBytes: goal.testBytes(up: false))
         } else {
             if goal.wantsSeries {
                 let r = await WindscribeCLI.rtt(socksPort: port, count: goal.samples)
@@ -569,13 +854,13 @@ final class SmartConnect: ObservableObject {
                 }
             }
             if goal.w.sustained > 0, !Task.isCancelled {
-                let s = await WindscribeCLI.sustained(socksPort: port, seconds: goal.seconds, streams: goal.streams, url: goal.downloadURL)
+                let s = await WindscribeCLI.sustained(socksPort: port, seconds: goal.seconds, streams: goal.streams, maxBytes: goal.testBytes(up: false), url: goal.downloadURL)
                 m.sustained = s.min
                 m.speed = s.median
             } else if goal.w.down > 0, !Task.isCancelled {
-                m.speed = await WindscribeCLI.downloadSpeed(socksPort: port, seconds: goal.seconds, streams: goal.streams, url: goal.downloadURL)
+                m.speed = await WindscribeCLI.downloadSpeed(socksPort: port, seconds: goal.seconds, streams: goal.streams, maxBytes: goal.testBytes(up: false), url: goal.downloadURL)
             }
-            if goal.w.up > 0, !Task.isCancelled { m.upload = await WindscribeCLI.uploadSpeed(socksPort: port, seconds: goal.seconds, streams: goal.streams) }
+            if goal.w.up > 0, !Task.isCancelled { m.upload = await WindscribeCLI.uploadSpeed(socksPort: port, seconds: goal.seconds, streams: goal.streams, maxBytes: goal.testBytes(up: true)) }
         }
         m.score = goal.score(m)
         return m
@@ -586,7 +871,7 @@ final class SmartConnect: ObservableObject {
         let web = await WindscribeCLI.webResponse(socksPort: socksPort)
         if web >= WindscribeCLI.webFailedMs { return Measure(failure: "No traffic comes through") }   // no page: no need to wait for a download
         if Task.isCancelled { return Measure() }
-        let speed = await WindscribeCLI.downloadSpeed(socksPort: socksPort)
+        let speed = await WindscribeCLI.downloadSpeed(socksPort: socksPort)   // 4 s: a slow server gets time to begin
         // Ping is left out: some tunnels (V2Ray, Outline) do not carry it, and one formula has to fit them all.
         return Measure(score: WindscribeResult.score(ping: nil, loss: nil, jitter: nil, web: web, speed: speed), speed: speed, web: web)
     }
@@ -598,9 +883,56 @@ final class SmartConnect: ObservableObject {
         init(process: Process, port: Int) { self.process = process; self.port = port }
     }
 
-    private func startSide(_ c: Connection) async -> (side: Side?, failure: String?) {
+    /// The card the side Xrays leave by. Tools/qa-smart-connect.py runs its test servers on 127.0.0.1, which a probe
+    /// bound to the Wi-Fi card cannot reach: `FIVET_QA_LOOPBACK=1` (test builds only) leaves the probe unbound.
+    private static func probeInterface() -> String? {
+        #if !DISTRIBUTION
+        if ProcessInfo.processInfo.environment["FIVET_QA_LOOPBACK"] == "1" { return nil }
+        #endif
+        return NetworkIdentity.physicalInterface()
+    }
+
+    // MARK: Repair (ServerRepair)
+
+    private var repairTask: Task<Void, Never>?
+
+    /// Tries the servers that did not answer with other hellos, once the Mac is online again through another VPN.
+    func repairSoon(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        repairTask?.cancel()
+        repairTask = Task {
+            try? await Task.sleep(nanoseconds: 20_000_000_000)   // the new VPN first: its own checks use the line
+            guard !Task.isCancelled, !self.running, !self.looking, !self.vpn.killSwitchActive else { return }
+            _ = await self.repair(ids)
+        }
+    }
+
+    /// The servers that answered with another hello, which FiveT uses from now on. Three servers at most, a page each.
+    private func repair(_ ids: [UUID]) async -> Set<UUID> {
+        var fixed: Set<UUID> = []
+        let list = ids.compactMap { store.connection(id: $0) }.filter { $0.isV2Ray && !isUp($0.id) }
+        for c in list.prefix(3) where !Task.isCancelled {
+            if ServerRepair.fingerprint(for: c) != nil { ServerRepair.keep(nil, for: c); continue }   // the repair failed too: next time as saved
+            guard let out = V2RayConfig.object(c.v2rayOutbound), ServerRepair.mayTry(c) else { continue }
+            let tries = ServerRepair.candidates(out)
+            var worked: String?
+            for fp in tries where worked == nil && !Task.isCancelled {
+                guard let side = await startSide(c, fingerprint: fp).side else { continue }
+                if await WindscribeCLI.webResponse(socksPort: side.port, tries: 1, maxSeconds: 6) < WindscribeCLI.webFailedMs { worked = fp }
+                stopSide(side)
+            }
+            if Task.isCancelled { break }
+            if let worked { ServerRepair.keep(worked, for: c); fixed.insert(c.id) }
+            Diag.event("server.repair", ["name": c.name, "tried": tries, "worked": worked ?? ""])
+            if let worked { Log.shared.write("[\(c.name)] its server did not answer; it does with the \(worked) handshake, used on this network from now on") }
+        }
+        return fixed
+    }
+
+    private func startSide(_ c: Connection, fingerprint: String? = nil) async -> (side: Side?, failure: String?) {
         let port = V2RayConfig.freePort()
-        guard let config = try? V2RayConfig.forProbe(c, port: port, interface: NetworkIdentity.physicalInterface(), serverIPs: probeIPs) else {
+        guard let config = try? V2RayConfig.forProbe(c, port: port, interface: Self.probeInterface(), serverIPs: probeIPs,
+                                                      fingerprint: fingerprint ?? ServerRepair.fingerprint(for: c)) else {
             return (nil, "Its server settings are missing")
         }
         let p = Process()
@@ -641,7 +973,7 @@ final class SmartConnect: ObservableObject {
         // One more try before a server is written off: a single missed page would take a good VPN out of the choice.
         if m.failure != nil, !Task.isCancelled { m = await measure(socksPort: side.port) }
         Log.shared.write("Smart Connect: \(c.name) checked in the background: " + (m.failure ?? "score \(m.score ?? 0), web \(Int(m.web ?? 0)) ms, \(String(format: "%.1f", m.speed ?? 0)) Mbit/s"))
-        return m.failure == nil ? m : Measure(failure: "Its server does not answer")
+        return m.failure == nil ? m : Measure(failure: Self.noAnswer)
     }
 
     // MARK: Quiet re-check while a VPN is up
@@ -664,11 +996,17 @@ final class SmartConnect: ObservableObject {
     /// fresh when Connect is pressed. A small request each (no download: it would cost data on a hotspot). It
     /// never connects, disconnects or switches anything; a VPN that no longer answers just loses its fresh score.
     func rescore() async {
-        guard !running, !rescoring, !WindscribeMax.scanActive, !vpn.killSwitchActive, NetworkIdentity.shared.current != nil, upNow() != nil else { return }
+        guard !running, !looking, !rescoring, !WindscribeMax.scanActive, !vpn.killSwitchActive, NetworkIdentity.shared.current != nil, upNow() != nil else { return }
         rescoring = true
-        defer { rescoring = false }
+        let began = Date()
+        var sides = 0, checked = 0
+        Diag.event("rescore.start", ["vpns": entries.filter { isOn($0) && !$0.builtIn }.count])
+        defer {
+            rescoring = false
+            Diag.event("rescore.end", ["seconds": Date().timeIntervalSince(began), "sides": sides, "checked": checked])
+        }
         for e in entries where isOn(e) && !e.builtIn {
-            if running || Task.isCancelled { return }
+            if running || looking || Task.isCancelled { return }
             let k = key(e)
             guard let old = remembered[k], let speed = old.speed, let c = store.connection(id: e.id) else { continue }
             var web: Double
@@ -676,11 +1014,12 @@ final class SmartConnect: ObservableObject {
                 if splitOnly(e.id) { continue }
                 web = await WindscribeCLI.webResponse(socksPort: nil, tries: 1, maxSeconds: 3)
             } else if c.isV2Ray {
+                sides += 1
                 guard let side = await startSide(c).side else { stale(k); continue }
                 web = await WindscribeCLI.webResponse(socksPort: side.port, tries: 1, maxSeconds: 3)
                 stopSide(side)
             } else { continue }
-            if running || Task.isCancelled || key(e) != k || upNow() == nil { return }   // a run began, the Mac changed network, or the VPN went down
+            if running || looking || Task.isCancelled || key(e) != k || upNow() == nil { return }   // a run began, the Mac changed network, or the VPN went down
             if web >= WindscribeCLI.webFailedMs { stale(k); continue }
             var m = old
             m.web = web
@@ -688,6 +1027,7 @@ final class SmartConnect: ObservableObject {
             m.at = Date()
             remembered[k] = m
             saveRemembered()
+            checked += 1
         }
     }
 
@@ -714,13 +1054,47 @@ final class SmartConnect: ObservableObject {
         saveRemembered()
     }
 
-    /// The VPN that fails over takes: the best score of the others, else the next in the ring. Callable from any thread.
-    nonisolated static func failoverNext(ring: [UUID], from current: UUID) -> UUID? {
+    /// What tells one VPN's server from another's to a filter: the address ranges (/16) it is in, and how it speaks.
+    struct Mark: Equatable { var ranges: Set<String>, type: String }
+
+    private nonisolated static func mark(_ c: Connection) -> Mark {
+        let hosts = c.isOpenVPN ? OpenVPNProfile.serverHosts(c.ovpnProfile) : V2RayConfig.serverAddresses(of: c.v2rayOutbound)
+        // Names from what was found at the last connects: no lookup now, while the VPN is down.
+        let ips = hosts.flatMap { VPNManager.isIPAddress($0) ? [$0] : VPNManager.rememberedAddresses($0) ?? [] }
+        return Mark(ranges: Set(ips.compactMap(range)), type: c.isOpenVPN ? "OpenVPN" : V2RayConfig.summary(c.v2rayOutbound))
+    }
+
+    nonisolated static func range(_ ip: String) -> String? {
+        let p = ip.split(separator: ".")
+        return p.count == 4 ? p.prefix(2).joined(separator: ".") : nil
+    }
+
+    /// Points a VPN loses for being like the one that failed.
+    nonisolated static func likeness(_ a: Mark?, _ b: Mark?) -> Int {
+        guard let a, let b else { return 0 }
+        return (a.ranges.isDisjoint(with: b.ranges) ? 0 : 30) + (!a.type.isEmpty && a.type == b.type ? 10 : 0)
+    }
+
+    /// The VPN a failover takes: one `chain` has not tried yet, of those the best score, else the next in the ring. Callable from any thread.
+    nonisolated static func failoverNext(ring: [UUID], from current: UUID, chain: FailoverChain) -> UUID? {
         func read() -> UUID? {
             MainActor.assumeIsolated {
-                let order = failoverOrder(ring: ring, from: current, scores: shared.scores())
-                shared.forget(current)
-                return order.first
+                // One like the VPN that failed is worth less: the filter blocks whole address ranges, and types, at once.
+                let marks = Dictionary(uniqueKeysWithValues: ring.compactMap { id in ConnectionStore.shared.connection(id: id).map { (id, mark($0)) } })
+                let points = SmartLearner.shared.points(ring)
+                let plain = shared.scores()
+                let scores = Dictionary(uniqueKeysWithValues: plain.map { id, s in (id, max(0, s - likeness(marks[id], marks[current]))) })
+                let dead = Set(ring.filter { SmartLearner.shared.starts.hopeless($0, at: Date()) != nil })
+                func first(_ scores: [UUID: Int]) -> UUID? { chain.sorted(failoverOrder(ring: ring, from: current, scores: scores, dead: dead)).first }
+                let without = first(plain)
+                let byScore = first(scores)
+                let byHistory = first(Dictionary(uniqueKeysWithValues: scores.map { ($0.key, max(0, $0.value - (points[$0.key] ?? 0))) }))
+                let next = SmartLearner.acts ? byHistory : byScore
+                SmartLearner.shared.compare("failover", chosen: next, byHistory: byHistory, points: points)
+                if !SmartLearner.acts, next != without { Diag.event("failover.unlike", ["to": next.flatMap { ConnectionStore.shared.connection(id: $0)?.name } ?? "", "insteadOf": without.flatMap { ConnectionStore.shared.connection(id: $0)?.name } ?? ""]) }
+                // One quick try is no proof against it: its score waits for the next quiet check instead of being lost.
+                if chain.startedInVain(current), let e = shared.entries.first(where: { $0.id == current }) { shared.stale(shared.key(e)) } else { shared.forget(current) }
+                return next
             }
         }
         return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
@@ -779,7 +1153,7 @@ final class SmartConnect: ObservableObject {
     private func remember(_ m: Measure, for e: Entry, key k: String) {
         guard m.score != nil, key(e) == k else { return }
         var kept = m
-        kept.note = "Measured earlier"
+        kept.note = Self.earlier
         kept.at = Date()
         let unmarked = k.components(separatedBy: "|").prefix(2).joined(separator: "|")
         remembered = remembered.filter { !$0.key.hasPrefix(unmarked) }   // the scores of its earlier profiles
@@ -787,12 +1161,22 @@ final class SmartConnect: ObservableObject {
         saveRemembered()
     }
 
+    /// A .fivet backup's measurements: added where this Mac has none (its own are newer). Returns how many.
+    func restoreRemembered(_ data: Data) -> Int {
+        guard let m = try? JSONDecoder().decode([String: Measure].self, from: data) else { return 0 }
+        let new = m.filter { remembered[$0.key] == nil }
+        guard !new.isEmpty else { return 0 }
+        remembered.merge(new) { mine, _ in mine }
+        saveRemembered()
+        return new.count
+    }
+
     private func saveRemembered() {
         if let data = try? JSONEncoder().encode(remembered) { try? data.write(to: rememberedURL, options: .atomic) }
     }
 
     /// Connects `e` the way it is set to connect and waits until it is up or has failed.
-    private func connect(_ e: Entry) async -> (ok: Bool, failure: String?) {
+    private func connect(_ e: Entry, within limit: TimeInterval = 60) async -> (ok: Bool, failure: String?) {
         if e.builtIn {
             guard let m = WindscribeMax.service(for: e.id) else { return (false, "Not found") }
             // shortcut: the kill switch covers FiveT's own VPNs; its block knows no address of this service, which
@@ -802,9 +1186,9 @@ final class SmartConnect: ObservableObject {
             return (up, up ? nil : (m.notice?.text ?? "Did not connect"))
         }
         guard let c = store.connection(id: e.id) else { return (false, "Not found") }
-        vpn.connect(c, byUser: true)
+        vpn.connect(c, byUser: !background)
         let began = Date()
-        while Date().timeIntervalSince(began) < 60 {
+        while Date().timeIntervalSince(began) < limit {
             try? await Task.sleep(nanoseconds: 500_000_000)
             if Task.isCancelled { return (false, nil) }
             guard let s = vpn.status(for: c.id) else {
@@ -835,13 +1219,78 @@ final class SmartConnect: ObservableObject {
         // Nothing was connected (every check failed, or stopped before the first try): leave things as they are.
         // Not judged by "is it still up": a built-in service that is stepping aside still says connected for a moment.
         guard changed else { return }
+        // The person disconnected meanwhile: what this run was connecting goes too, and nothing comes back.
+        let before = dropped ? nil : before
+        let block = !dropped && (blockedAtStart || before?.builtIn == false)
         // The block stays while a saved VPN is on its way back, and when it was there before the run. Otherwise the
         // run began on an open internet, or goes back to a built-in service, and must not end blocked.
-        vpn.stopOtherVPNs(keepBlock: blockedAtStart || before?.builtIn == false)
+        vpn.stopOtherVPNs(keepBlock: block)
+        if !block { vpn.releaseKillSwitch() }   // a VPN that ended by itself left no session to release it
         for m in WindscribeMax.all { _ = await m.stepAside() }
-        guard let before else { return }
+        guard let before, !dropped else { return }
         step = "Back to \(before.name)…"
         _ = await connect(before)
+    }
+
+    // MARK: Trying again when nothing could be connected
+
+    /// A run that connected nothing while no VPN is up tries again by itself: a network whose DNS is down for a
+    /// while (2026-12-17: 20 min) left the Mac with no VPN until the person clicked again. 30 s, 60 s, then every
+    /// 2 min; at once after a network change or a wake (retrySoon). Ends with any VPN up, Stop, or a Disconnect.
+    private var retryTimer: Timer? { didSet { if retryPending != (retryTimer != nil) { retryPending = retryTimer != nil } } }
+    /// A try is waiting: the menu and the tab offer Stop for it.
+    @Published private(set) var retryPending = false
+    private(set) var retryRound = 0
+
+    nonisolated static func retryDelay(round: Int) -> TimeInterval { [30, 60, 120][min(max(round, 0), 2)] }
+
+    /// Arms the next try and returns what the notice adds; "" when no retry is due (a goal run, ranking only, a VPN is up).
+    private func scheduleRetry() -> String {
+        guard goal.isGeneral, !rankOnly, upNow() == nil else { retryRound = 0; return "" }
+        let delay = Self.retryDelay(round: retryRound)
+        retryRound += 1
+        armRetry(after: delay)
+        return " Trying again in \(Int(delay)) s."
+    }
+
+    private func armRetry(after delay: TimeInterval) {
+        retryTimer?.invalidate()
+        let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.retryTimer = nil
+                guard !self.running, self.upNow() == nil else { self.retryRound = 0; return }   // something is up: done
+                // FiveT is reconnecting a VPN by itself (its retries, a failover): let that finish first, or a run
+                // would switch away from it halfway.
+                if self.vpn.sessions.contains(where: { s in s.phase == .connecting && s.connectionID.flatMap { self.store.connection(id: $0) }?.isOtherVPN == true }) {
+                    self.armRetry(after: delay); return
+                }
+                // Never the setup's password prompt from a timer: the person's next click does that.
+                guard !self.vpn.needsSetup else { self.armRetry(after: Self.retryDelay(round: 2)); return }
+                Log.shared.write("Smart Connect: trying again (round \(self.retryRound + 1))")
+                self.start(background: true)
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        retryTimer = t
+        Diag.event("smart.retry", ["in": delay, "round": retryRound])
+    }
+
+    /// The network came back or changed, or the Mac woke: a waiting retry goes in a few seconds, not at its timer.
+    func retrySoon() {
+        guard retryTimer != nil, !running else { return }
+        armRetry(after: 3)
+    }
+
+
+    /// The person disconnected or stopped Smart Connect: no more tries, and no switch from the test after a first connect.
+    func cancelRetry() {
+        endLook()
+        guard retryTimer != nil || retryRound > 0 else { return }
+        retryTimer?.invalidate(); retryTimer = nil
+        retryRound = 0
+        Diag.event("smart.retry.cancel")
+        vpn.clearDiagClocks("Smart Connect stopped")
     }
 
     private func tell(_ text: String, error: Bool = false, connection: UUID? = nil) {

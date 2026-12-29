@@ -69,7 +69,8 @@ if let first = cliArgs.first {
                 if let dir = ProcessInfo.processInfo.environment["FIVET_LAUNCH_CONFIG"] {
                     let conn = V2RayConfig.connection(from: c, taken: [])
                     let text = (try? V2RayConfig.forLaunch(conn, tun: "utun199", localDNS: ["192.168.8.1"], direct: ["203.0.113.10/32"],
-                                                           serverIPs: VPNManager.lookUp(V2RayConfig.serverNames(of: conn.v2rayOutbound)), verbose: false)) ?? "{}"
+                                                           serverIPs: VPNManager.lookUp(V2RayConfig.serverNames(of: conn.v2rayOutbound)), verbose: false,
+                                                           serverless: ProcessInfo.processInfo.environment["FIVET_SERVERLESS"] == "1")) ?? "{}"
                     let file = (dir as NSString).appendingPathComponent("\(c.host)-\(c.port).json")
                     try? text.write(toFile: file, atomically: true, encoding: .utf8)
                     // And Smart Connect's check of it (SOCKS on 127.0.0.1:10899, over en0).
@@ -129,18 +130,36 @@ if let first = cliArgs.first {
     case "--check-windscribe":
         // Windscribe's parsers against sample output, and (read only) what Windscribe on this Mac says.
         exit(WindscribeCheck.run())
+    case "--print-traffic":
+        // The most MB each Smart Connect goal's tests move through one VPN, for the build (Tools/traffic-gate.py).
+        SmartGoal.all.forEach { print($0.name, Double($0.worstBytes) / 1_000_000) }
+        exit(0)
     case "--check-expressvpn":
         // Express's parsers against sample output, and (read only) what ExpressVPN on this Mac says.
         exit(ExpressCheck.run())
     case "--check-network":
         // The route/address helpers behind reconnect, split DNS and the kill switch, against fixed samples.
         exit(NetworkCheck.run())
+    case "--check-icon":
+        // The menu bar icon in every style and state at the size of a normal display (test builds only).
+        #if DISTRIBUTION
+        print("--check-icon is for test builds"); exit(2)
+        #else
+        exit(MenuBarIcon.runCheck())
+        #endif
     case "--check-store", "--check-store-child", "--check-log":
         // The connections file (a damaged or half-readable one is kept aside) and the log's event tail, against throwaway folders (test builds only).
         #if DISTRIBUTION
         print("\(first) is for test builds"); exit(2)
         #else
         exit(first == "--check-log" ? StoreCheck.runLog() : first == "--check-store" ? StoreCheck.run() : StoreCheck.child())
+        #endif
+    case "--check-mcp":
+        // The MCP server's answers, against a throwaway folder (test builds only).
+        #if DISTRIBUTION
+        print("--check-mcp is for test builds"); exit(2)
+        #else
+        MCPCheck.run()
         #endif
     case "--check-download":
         // A subscription address fetched the way FiveT does it (test builds only): prints "OK <n> configs" or "REFUSED <reason>".
@@ -151,6 +170,20 @@ if let first = cliArgs.first {
         Task {
             do { print("OK \(try await V2RayConfig.fetchSubscription(url).configs.count) configs") }
             catch { print("REFUSED \(error.localizedDescription)") }
+            exit(0)
+        }
+        RunLoop.main.run()
+        #endif
+    case "--check-import":
+        // Text or a subscription address added the way Settings does it, into a throwaway FIVET_DATA_DIR (test builds only).
+        #if DISTRIBUTION
+        print("--check-import is for test builds"); exit(2)
+        #else
+        guard cliArgs.count > 1, ConnectionStore.testCopy else { print("usage: FIVET_DATA_DIR=<empty folder> --check-import TEXT"); exit(2) }
+        Task { @MainActor in
+            let out = await VPNImport.addText(cliArgs[1], from: "a test")
+            print("added \(out.added.count)")
+            try? await Task.sleep(nanoseconds: 1_000_000_000)   // the store and the diag log write a moment later
             exit(0)
         }
         RunLoop.main.run()
@@ -173,7 +206,7 @@ if let first = cliArgs.first {
     case "--print-install":
         // The root shell command Install Helper… runs (no secrets in it), for checking its syntax.
         print(Setup.installCommands(sources: [URL(fileURLWithPath: Setup.bundledOpenfortivpnPath)], openvpn: Setup.bundledOpenVPNPath,
-                                    xray: Setup.bundledXrayPath, geo: Setup.bundledXrayGeoPath))
+                                    xray: Setup.bundledXrayPath, geo: Setup.bundledXrayGeoPath, ads: Setup.bundledAdListPath))
         exit(0)
     case "--print-helper":
         // The root helper script Install Helper… installs, for reading and testing it (no secrets in it).
@@ -181,6 +214,8 @@ if let first = cliArgs.first {
         exit(0)
     default:
         if !first.hasPrefix("--") { exit(FiveTCLI.run(cliArgs)) }
+        // A check this build does not have must not open a second FiveT on the user's data: it takes over the MCP socket.
+        if first.hasPrefix("--check-") { print("this build has no \(first)"); exit(2) }
     }
 }
 

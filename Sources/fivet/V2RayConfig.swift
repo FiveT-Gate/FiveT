@@ -425,6 +425,33 @@ enum V2RayConfig {
         return Imported(name: name, outbound: out, host: host, port: port)
     }
 
+    /// Newer Xray (patterniha's 26.12 build first) reads a server's settings flat (address, port and the user's id or
+    /// password directly in "settings") and refuses the "vnext"/"servers" lists FiveT saves. Lifts up the first server and
+    /// its first user, as written at launch; the saved connection keeps its form. Xray 26.11 reads the flat form too.
+    static func flattened(_ out: [String: Any]) -> [String: Any] {
+        guard var flat = out["settings"] as? [String: Any] else { return out }
+        if var server = (flat.removeValue(forKey: "vnext") as? [[String: Any]])?.first {
+            let user = (server.removeValue(forKey: "users") as? [[String: Any]])?.first ?? [:]
+            flat.merge(server) { _, b in b }
+            flat.merge(user) { _, b in b }
+        } else if let server = (flat.removeValue(forKey: "servers") as? [[String: Any]])?.first {
+            flat.merge(server) { _, b in b }
+        }
+        var o = out
+        o["settings"] = flat
+        if var st = o["streamSettings"] as? [String: Any], var tls = st["tlsSettings"] as? [String: Any],
+           let old = tls.removeValue(forKey: "pinnedPeerCertificateChainSha256") {
+            // Xray ignores this name now, so a server with a certificate of its own failed. Its successor is one line of hex
+            // SHA-256 values and refuses anything else: a pin in another form is left out, as Xray did.
+            let pins = ((old as? [String]) ?? []).map { $0.replacingOccurrences(of: ":", with: "").lowercased() }
+                .filter { $0.count == 64 && $0.allSatisfy(\.isHexDigit) }
+            if !pins.isEmpty, tls["pinnedPeerCertSha256"] == nil { tls["pinnedPeerCertSha256"] = pins.joined(separator: ",") }
+            st["tlsSettings"] = tls
+            o["streamSettings"] = st
+        }
+        return o
+    }
+
     /// The server an outbound connects to.
     static func server(of out: [String: Any]) -> (String, Int) {
         let settings = out["settings"] as? [String: Any] ?? [:]
@@ -754,7 +781,23 @@ enum V2RayConfig {
     /// DNS servers Xray asks, through the V2Ray server, over TCP: Xray 26.10 on macOS 27 cannot bind a
     /// UDP socket to the Wi-Fi ("falied to set interface"), so a UDP question to the server's relay
     /// never gets back out of the TUN, while TCP does (measured: 0.4-0.8 s a name, 0.01 s again).
-    static let remoteDNS = ["tcp://1.1.1.1", "tcp://8.8.8.8"]
+    /// 8.8.8.8 first: 1.1.1.1 can take 2.4 s to say SERVFAIL (bluepigeon.pages.dev, 2026-12-18) where 8.8.8.8 answers
+    /// in 0.3 s. Xray's own 4 s each: a question over TCP through a slow tunnel (0.8-1.5 s a round trip) needs more
+    /// than 2 s, and 2 s made every name fail (api.anthropic.com, github.com, 2026-12-19 23:02). The first answer
+    /// fits Smart DNS's wait (`SmartDNS.normalTimeout`).
+    static let remoteDNS: [[String: Any]] = ["tcp://8.8.8.8", "tcp://1.1.1.1"].map { ["address": $0, "timeoutMs": 4000] }
+
+    /// How long the local network's DNS may take for an Iranian name before the VPN's is asked. A router asks its own
+    /// server again only after 2 s, so many answers come at 2.1-2.2 s (11 of 60 names, 2026-12-28, and 6 never came):
+    /// less throws those away, and Xray's own 4 s left no time for the VPN's answer inside `SmartDNS.normalTimeout`.
+    static let iranianDNSWait = 2500
+    /// The policy level of the Mac's own lookups, only to give them `lookupIdle`. An unusual number: an imported server
+    /// may carry a level of its own (0, 1 and 8 are common), and this must not cut its connections short.
+    static let lookupLevel = 53
+    /// Seconds without a question after which Xray forgets a lookup (it does so within twice this). Its TUN knows an
+    /// exchange by the Mac's port alone, and for 5 minutes the next program with that port got its answer from the DNS
+    /// server the last one had asked, which it threw away (report 44).
+    static let lookupIdle = 10
 
     /// The host names (not addresses) the server settings connect to: every "address" in the outbound
     /// (the server, and any other one an XHTTP download setting names). FiveT looks them up before the
@@ -826,8 +869,8 @@ enum V2RayConfig {
     /// `interface` (the Wi-Fi or Ethernet card) keeps the check off a VPN that is up, so it measures the server itself.
     /// `serverIPs` (while the kill switch blocks): the server's name is answered from these, the addresses the
     /// block lets through, instead of a lookup of Xray's own that the block may slow down or answer differently.
-    static func forProbe(_ c: Connection, port: Int, interface: String?, serverIPs: [String: [String]] = [:]) throws -> String {
-        guard var proxy = object(c.v2rayOutbound),
+    static func forProbe(_ c: Connection, port: Int, interface: String?, serverIPs: [String: [String]] = [:], fingerprint: String? = nil) throws -> String {
+        guard var proxy = object(c.v2rayOutbound).map(flattened).map({ ServerRepair.apply(fingerprint, to: $0) }),
               let proto = proxy["protocol"] as? String, protocols.contains(proto.lowercased()) else {
             throw Failure("its server settings are missing")
         }
@@ -836,14 +879,14 @@ enum V2RayConfig {
         let known = serverIPs.filter { !$0.value.isEmpty }
         var sockopt: [String: Any] = interface.map { ["interface": $0] } ?? [:]
         if !known.isEmpty { sockopt["domainStrategy"] = "UseIP" }   // the server's name goes to the hosts below
-        if proto.lowercased() == "wireguard" { sockopt["domainStrategy"] = "UseIPv4v6" }
         st["sockopt"] = sockopt.isEmpty ? nil : sockopt
         if var tls = st["tlsSettings"] as? [String: Any] { tls["allowInsecure"] = nil; st["tlsSettings"] = tls }
         proxy["streamSettings"] = st
+        let split = hardenServerDial(&proxy, probe: true, addresses: known.values.map(\.count).max() ?? 0, interface: interface)
         var config: [String: Any] = [
             "log": ["loglevel": "warning"],
             "inbounds": [["protocol": "socks", "listen": "127.0.0.1", "port": port, "settings": ["auth": "noauth", "udp": false] as [String: Any]] as [String: Any]],
-            "outbounds": [proxy],
+            "outbounds": [proxy] + (split.map { [$0] } ?? []),
         ]
         if !known.isEmpty {
             config["dns"] = ["hosts": Dictionary(known.map { ("full:" + $0.key.lowercased(), $0.value as Any) }, uniquingKeysWith: { a, _ in a })] as [String: Any]
@@ -851,9 +894,121 @@ enum V2RayConfig {
         return json(config)
     }
 
+    /// "Open Some Filtered Sites Directly" (patterniha's Serverless for Iran, its oob variant): sites Iran blocks by name but
+    /// that still serve an Iranian address go out over the Mac's own internet instead of the server. Their DNS still
+    /// comes through the VPN (the real address), and the TLS hello leaves in pieces so the filter cannot read the name.
+    /// Tested 2026-12-21 on an Iranian line: every site below opened 3 of 3 times. Needs patterniha's Xray build.
+    /// YouTube is here by the maintainer's choice (2026-12-24); its videos need `googleNetworks`.
+    static let serverlessDomains = [
+        "youtube.com", "youtu.be", "youtube-nocookie.com", "ytimg.com", "googlevideo.com", "ggpht.com",
+        "facebook.com", "facebook.net", "fbcdn.net", "fb.com",
+        "reddit.com", "redd.it", "redditmedia.com", "redditstatic.com",
+        "soundcloud.com", "sndcdn.com", "vimeo.com", "vimeocdn.com",
+        "pinterest.com", "pinimg.com",
+    ]
+    /// Google's own addresses that serve YouTube videos (from gstatic.com/ipranges/goog.json, 2026-12-25). YouTube names two
+    /// servers per video: a near one, often at a local internet provider, and one of these. Measured 2026-12-25 on an Iranian
+    /// line: the filter freezes the provider's after 16 to 112 KB, whatever the hello looks like, and the player waits 5 s and
+    /// falls to 144p; Google's own came whole 12 of 12 times. Refused at once, the near one makes the player take the other.
+    /// For a video that has no server in here (0 of 47 sampled), every fourth try goes to the near one over the VPN: asked from
+    /// abroad it does not send the video but names one of Google's own. The player asks 4 times in 0.1 s, so one of them goes there.
+    /// All tries over the VPN would cost every video 1 to 11 s at the start.
+    static let googleNetworks = [
+        "64.15.112.0/20", "64.233.160.0/19", "66.102.0.0/20", "72.14.192.0/18", "74.125.0.0/16", "108.177.0.0/17",
+        "142.250.0.0/15", "172.217.0.0/16", "172.253.0.0/16", "173.194.0.0/16", "192.178.0.0/15", "208.65.152.0/22",
+        "208.117.224.0/19", "209.85.128.0/17", "216.58.192.0/19", "216.239.32.0/19",
+        "2001:4860::/32", "2404:6800::/32", "2607:f8b0::/32", "2800:3f0::/32", "2a00:1450::/32", "2c0f:fb50::/32",
+    ]
+    /// The ways out for `serverlessDomains`: "sl-try" sends the hello whole and, when nothing answers in 2 s, again
+    /// through "sl-split" (the hello in pieces, out of band). The three "sl-no" refuse: `serverlessMix` takes them in turn with the VPN.
+    static func serverlessOutbounds() -> [[String: Any]] {
+        // ForceIP: in apps-only mode the site comes as a name, which Xray's DNS (through the VPN) answers, never the filtered local one.
+        let ip: [String: Any] = ["tcpUserTimeout": 4000, "domainStrategy": "ForceIP"]
+        return [masked("sl-try", splits: false, sockopt: ip.merging(["fallback": noResponseFallback("sl-split")]) { a, _ in a }),
+                masked("sl-split", splits: true, sockopt: ip)]
+            + (1...3).map { ["protocol": "blackhole", "tag": "sl-no\($0)"] }
+    }
+    /// A selector is the start of a tag: "proxy" is the VPN server alone.
+    static let serverlessMix: [String: Any] = ["tag": "sl-near", "selector": ["proxy", "sl-no"], "strategy": ["type": "roundRobin"]]
+
+    /// A direct way out whose writes are merged and, with `splits`, whose first packet (the TLS hello) leaves in
+    /// pieces with an out-of-band byte (patterniha's oob method), so the filter cannot read the name in it.
+    static func masked(_ tag: String, splits: Bool, sockopt: [String: Any], redirect: String? = nil) -> [String: Any] {
+        let merge: [String: Any] = ["type": "merge", "settings": ["times": 100, "delayMs": 30, "maxBytes": 16384] as [String: Any]]
+        let split: [String: Any] = ["type": "fragment", "settings": ["packets": "1-1", "lengths": ["43"], "delays": ["30"], "maxSplit": "2"] as [String: Any]]
+        var so = sockopt
+        if splits { so["dialMode"] = "oob.0,0" }
+        var o: [String: Any] = ["protocol": "freedom", "tag": tag,
+                                "streamSettings": ["finalmask": ["tcp": splits ? [merge, split] : [merge]], "sockopt": so] as [String: Any]]
+        if let redirect { o["settings"] = ["redirect": redirect] }
+        return o
+    }
+
+    /// When nothing answers a new connection for 2 s, it is dialled again through `via`, its first bytes resent.
+    static func noResponseFallback(_ via: String) -> [String: Any] {
+        ["noResponseFallbackDialerProxy": via, "maxBufferSize": 16384, "waitMs": 2000, "passPrimaryConnAddress": true]
+    }
+
+    /// The connection to the V2Ray server, in the tunnel and in Smart Connect's checks alike (patterniha's Xray): a dead
+    /// server fails within seconds instead of hanging (TCP and TLS handshake limits, tcpUserTimeout); a server name with
+    /// several known addresses races them and keeps the first that finishes TLS; and a TLS or Reality server the filter
+    /// silently drops is dialled again after 2 s with its hello split ("sv-split"). Not for servers without TLS: they
+    /// answer nothing until the site does, so a slow site would look like a block and its request be sent twice. Not for
+    /// UDP transports (Hysteria2, mKCP). Returns the "sv-split" way out the fallback needs, or nil.
+    static func hardenServerDial(_ proxy: inout [String: Any], probe: Bool, addresses: Int, interface: String? = nil) -> [String: Any]? {
+        var st = proxy["streamSettings"] as? [String: Any] ?? [:]
+        let net = (st["network"] as? String ?? "tcp").lowercased()
+        if (proxy["protocol"] as? String)?.lowercased() == "wireguard" {
+            // Its server's name is answered by Xray's hosts (the addresses FiveT found) only with this set. IPv4 first: with
+            // plain UseIP Xray draws one of all the addresses, and an IPv6 one goes nowhere on most networks.
+            st["sockopt"] = (st["sockopt"] as? [String: Any] ?? [:]).merging(["domainStrategy": "UseIPv4v6"]) { _, b in b }
+            proxy["streamSettings"] = st
+            return nil
+        }
+        guard (proxy["protocol"] as? String)?.lowercased() != "hysteria", !["hysteria", "kcp", "mkcp", "quic"].contains(net) else { return nil }
+        var so = st["sockopt"] as? [String: Any] ?? [:]
+        so["tcpHandshakeTimeout"] = probe ? 4000 : 6000
+        so["tcpUserTimeout"] = 10000
+        if addresses > 1 {   // only with the addresses in Xray's hosts: a lookup through the tunnel itself would never answer
+            so["domainStrategy"] = "UseIP"
+            so["happyEyeballs"] = ["tryDelayMs": 250, "maxConcurrentTry": 4, "successDefinition": "tlshandshakecomplete"] as [String: Any]
+        }
+        let sec = (st["security"] as? String ?? "none").lowercased()
+        if sec == "tls", var tls = st["tlsSettings"] as? [String: Any] {
+            tls["tlsHandshakeTimeout"] = probe ? 5000 : 8000
+            st["tlsSettings"] = tls
+        }
+        let retry = sec == "tls" || sec == "reality"
+        if retry { so["fallback"] = noResponseFallback("sv-split") }
+        st["sockopt"] = so
+        proxy["streamSettings"] = st
+        guard retry else { return nil }
+        var splitOpt: [String: Any] = ["tcpUserTimeout": 10000]
+        if let interface { splitOpt["interface"] = interface }
+        return masked("sv-split", splits: true, sockopt: splitOpt)
+    }
+
+    /// Block Ads and Trackers: every name on FiveT's list (Tools/adblock.py), and the names under it.
+    static let adList = ["ext:adblock.dat:ads"]
+
+    static func serverlessRules() -> [[String: Any]] {
+        let video = ["domain:googlevideo.com"]
+        return [
+            // "!" = in none of them. In apps-only mode the site comes as a name, so this one never matches there.
+            ["network": "tcp", "domain": video, "ip": googleNetworks.map { "!" + $0 }, "balancerTag": "sl-near"],
+            // The filter always resets a whole hello with this name: split from the start saves the first try.
+            ["network": "tcp", "domain": video, "outboundTag": "sl-split"],
+            ["network": "tcp", "domain": serverlessDomains.map { "domain:" + $0 }, "outboundTag": "sl-try"],
+        ]
+    }
+
     static func forLaunch(_ c: Connection, tun: String?, localDNS: [String], direct: [String],
-                          serverIPs: [String: [String]] = [:], verbose: Bool) throws -> String {
-        guard var proxy = object(c.v2rayOutbound),
+                          serverIPs: [String: [String]] = [:], verbose: Bool,
+                          bypassIran: Bool = ConnectionStore.shared.bypassIran,
+                          serverless: Bool = ConnectionStore.shared.serverlessSites,
+                          adBlock: Bool = ConnectionStore.shared.adBlock, fingerprint: String? = nil,
+                          pingBlock: Bool = ExpressVPNCLI.appPath != nil) throws -> String {
+        guard var proxy = object(c.v2rayOutbound).map(flattened).map({ ServerRepair.apply(fingerprint, to: $0) }),
               let proto = proxy["protocol"] as? String, protocols.contains(proto.lowercased()) else {
             throw Failure("its server settings are missing")
         }
@@ -867,40 +1022,39 @@ enum V2RayConfig {
             }
             proxy["streamSettings"] = st
         }
-        if proto.lowercased() == "wireguard" {
-            // Its server's name is answered by Xray's hosts (the addresses FiveT found) only with this set. IPv4 first: with
-            // plain UseIP Xray draws one of all the addresses, and an IPv6 one goes nowhere on most networks.
-            var st = proxy["streamSettings"] as? [String: Any] ?? [:]
-            st["sockopt"] = ["domainStrategy": "UseIPv4v6"]
-            proxy["streamSettings"] = st
-        }
+        let serverSplit = hardenServerDial(&proxy, probe: false, addresses: serverIPs.values.map(\.count).max() ?? 0)
         var rules: [[String: Any]] = tun == nil ? [] : [
             // The Mac's DNS questions (it asks tunGateway) are answered by Xray's DNS.
             ["inboundTag": ["tun"], "network": "udp", "port": "53", "outboundTag": "dns-out"],
-            // Any other UDP is dropped. Xray cannot bind a UDP socket to the Wi-Fi here ("falied to set
-            // interface"), so what it sent on would go straight back into the TUN and loop. Browsers
-            // fall back from QUIC to TCP; the log shows "[tun -> block]" for each dropped flow.
-            ["inboundTag": ["tun"], "network": "udp", "outboundTag": "block"],
+            // QUIC (UDP 443) is dropped: browsers fall back to TCP, which beats QUIC carried inside a TCP tunnel.
+            // Other UDP (calls, games) goes on since patterniha's Xray (2026-12-21: its IPv6 sockets no longer get
+            // IP_BOUND_IF, so the UDP socket binds to the Wi-Fi; a test TUN for 1.0.0.1 answered UDP DNS, no loop).
+            // Before it, all UDP was dropped: Xray could not bind a UDP socket to the Wi-Fi ("falied to set
+            // interface"), so what it sent on would go straight back into the TUN and loop.
+            ["inboundTag": ["tun"], "network": "udp", "port": "443", "outboundTag": "block"],
         ]
+        // Ads: before every way out, Iranian sites' and directly opened ones included. This catches what did not ask the Mac's DNS
+        // (an app with its own, apps-only mode); the DNS answer below ("no such name") stops the rest before it connects.
+        if adBlock { rules.append(["domain": adList, "outboundTag": "block"]) }
         rules.append(["ip": ["ext:geoip-lite.dat:private"], "outboundTag": "direct"])
         if !direct.isEmpty { rules.append(["ip": direct, "outboundTag": "direct"]) }
         var servers: [Any] = []
         // Chosen domains go direct whatever the Iranian switch says; their names are resolved through the VPN.
         let custom = ConnectionStore.shared.bypassDomains.map { "domain:" + $0 }
         if !custom.isEmpty { rules.append(["domain": custom, "outboundTag": "direct"]) }
-        if ConnectionStore.shared.bypassIran {
+        if bypassIran {
             rules.append(["domain": ["domain:ir"], "outboundTag": "direct"])
             rules.append(["ip": ["ext:geoip-lite.dat:ir"], "outboundTag": "direct"])
             if let local = localDNS.first {
                 // Only .ir names are asked of the local DNS; a custom domain is looked up through the VPN (a local resolver in Iran may filter it) and only its traffic goes direct.
-                servers.append(["address": local, "domains": ["domain:ir"], "skipFallback": true])
+                servers.append(["address": local, "domains": ["domain:ir"], "skipFallback": true, "timeoutMs": iranianDNSWait])
             }
         }
         servers += remoteDNS
         // Last: a name the world's DNS does not know (some Iranian sites' .com and .io names only exist
         // on Iranian resolvers: varzesh3.com, telewebion.com, virgool.io) is asked of the local one,
         // whose answer counts only when it is an Iranian address, so a filter's fake answer never does.
-        if ConnectionStore.shared.bypassIran, let local = localDNS.first {
+        if bypassIran, let local = localDNS.first {
             servers.append(["address": local, "expectIPs": ["ext:geoip-lite.dat:ir"]])
         }
         // The server's own name, answered from what the Mac found: no lookup through a server that is
@@ -911,6 +1065,12 @@ enum V2RayConfig {
             dns["hosts"] = Dictionary(known.map { ("full:" + $0.key.lowercased(), $0.value as Any) }, uniquingKeysWith: { a, _ in a })
             if known.values.contains(where: { $0.allSatisfy { $0.contains(":") } }) { dns["queryStrategy"] = "UseIP" }
         }
+        if serverless { rules += serverlessRules() }
+        // ExpressVPN's background service measures all its servers at once, on TCP port 81: thousands of connections through
+        // this VPN every 11 minutes, and each time the VPN stopped answering (report 25). They end here, sent nowhere. It
+        // learns nothing less: the TUN itself accepts every connection. By port and not by "process": finding the process
+        // costs Xray 11 ms a connection. Last before the server, so port 81 at home or in Iran still opens.
+        if tun != nil, pingBlock { rules.append(["inboundTag": ["tun"], "network": "tcp", "port": "81", "outboundTag": "block"]) }
         rules.append(["network": "tcp,udp", "outboundTag": "proxy"])
         // Apps-only: no TUN and no routes, just a SOCKS proxy on this Mac that the chosen apps are started with.
         let appInbound: [String: Any] = [
@@ -941,18 +1101,23 @@ enum V2RayConfig {
                 proxy,
                 ["protocol": "freedom", "tag": "direct"],
                 ["protocol": "blackhole", "tag": "block"],
+            ] + (serverSplit.map { [$0] } ?? []) + (serverless ? serverlessOutbounds() : []) + [
                 // A and AAAA go to Xray's DNS; every other type (HTTPS, TXT…) is answered at once with no
                 // records and no error (NOERROR, empty: what a resolver says for a name that has no record
                 // of that type, so a browser's HTTPS lookup falls back to plain A/AAAA without a fuss).
                 // Replaces nonIPQuery "reject", which Xray 26.10 warns it will remove and which answered
                 // REFUSED (rCode 5): put 5 here to get that behaviour back.
-                ["protocol": "dns", "tag": "dns-out", "settings": ["rules": [
+                // An ad name gets "no such name" (3) here, not in "dns" below: Xray's own lookups go there too, and a VPN
+                // server whose name is on the list would never be found.
+                ["protocol": "dns", "tag": "dns-out", "settings": ["userLevel": lookupLevel, "rules": (adBlock ? [["action": "return", "rCode": 3, "domain": adList]] : []) + [
                     ["action": "hijack", "qType": "1,28"],
                     ["action": "return", "rCode": 0],
-                ]]] as [String: Any],
+                ]] as [String: Any]] as [String: Any],
             ],
+            "policy": ["levels": ["\(lookupLevel)": ["connIdle": lookupIdle]]],
             "dns": dns,
-            "routing": ["domainStrategy": "AsIs", "rules": rules] as [String: Any],
+            "routing": (["domainStrategy": "AsIs", "rules": rules] as [String: Any])
+                .merging(serverless ? ["balancers": [serverlessMix]] : [:]) { a, _ in a },
         ]
         return json(config)
     }

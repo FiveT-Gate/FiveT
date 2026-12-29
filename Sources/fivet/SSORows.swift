@@ -3,13 +3,16 @@ import AppKit
 
 // MARK: - One code
 
-struct SSOEntryRow: View {
+/// A card like Proton Authenticator's (user decision 2026-12-24): what the code is for and its countdown on top, the code
+/// under a line, and FiveT's own shortcut at the bottom.
+struct SSOCodeCard: View {
     let id: UUID
     var nameFocus: FocusState<UUID?>.Binding
     let onRemove: () -> Void
     @ObservedObject private var store = SSOStore.shared
     @ObservedObject private var center = SSOCoordinator.shared
     @ObservedObject private var recording = ShortcutRecording.shared
+    @Environment(\.colorScheme) private var scheme
     @ViewState private var revealError: String?
 
     private var nameBinding: Binding<String> {
@@ -18,52 +21,70 @@ struct SSOEntryRow: View {
 
     var body: some View {
         if let entry = store.entry(id: id) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 16) {
-                    SSOIcon(name: entry.name, account: entry.account)
-                    VStack(alignment: .leading, spacing: 1) {
+            let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 5) {
+                    SSOIcon(name: entry.name, account: entry.account, size: 36)
+                    VStack(alignment: .leading, spacing: 0) {
                         InlineNameField(text: nameBinding, focus: nameFocus, id: id)
                         if !entry.account.isEmpty && entry.account != entry.name {
-                            Text(entry.account).font(.caption).foregroundStyle(.secondary)
+                            Text(entry.account).font(.subheadline).foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.middle)
                                 .padding(.leading, 7)
                         }
                     }
-                    .frame(width: 200, alignment: .leading)
-                    ShortcutChip(id: id)
-                        .frame(width: 190, alignment: .leading)
-                    Spacer(minLength: 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    CodeCountdown()
+                }
+                .frame(height: 42)   // the same with and without an account, so the lines of two cards meet
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
                     CodeReadout(secret: entry.secret)
-                    Menu {
-                        Button("Copy Code") { copyCode(entry) }
-                        Button("Rename") { nameFocus.wrappedValue = id }
-                        // The ✕ next to the shortcut shows only under the pointer; this is the way in for
-                        // the keyboard and VoiceOver.
-                        if entry.shortcut != nil {
-                            Button("Remove Shortcut") { store.mutate(id: id) { $0.shortcut = nil } }
-                        }
-                        Button("Show Secret…") { showSecret(entry) }
-                        Divider()
-                        Button("Remove…", role: .destructive) { onRemove() }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 16))
-                            .accessibilityLabel("More actions for \(entry.name.isEmpty ? "this code" : entry.name)")
+                    HStack {
+                        ShortcutChip(id: id)
+                            // The room the keycaps keep for their hover shape hangs out, so the keys meet the code's edge.
+                            .padding(.leading, entry.shortcut != nil && recording.activeID != id ? -6 : 0)
+                        Spacer(minLength: 4)
+                        actions(entry).padding(.trailing, -3)
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
+                    if let message = recording.messages[id] ?? center.problems[id] ?? revealError {
+                        Text(message).font(.subheadline).foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if recording.activeID == id {
+                        Text("Press the keys you want. Esc cancels, Delete removes the shortcut.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                if let message = recording.messages[id] ?? center.problems[id] ?? revealError {
-                    Text(message).font(.caption).foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if recording.activeID == id {
-                    Text("Press the keys you want. Esc cancels, Delete removes the shortcut.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
             }
-            .padding(.vertical, 5)
+            .background(shape.fill(scheme == .dark ? Color.white.opacity(0.06) : .white)
+                .shadow(color: .black.opacity(scheme == .dark ? 0 : 0.10), radius: 2, y: 1))
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.08)))
         }
+    }
+
+    private func actions(_ entry: SSOEntry) -> some View {
+        Menu {
+            Button("Copy Code") { copyCode(entry) }
+            Button("Rename") { nameFocus.wrappedValue = id }
+            // The ✕ next to the shortcut shows only under the pointer; this is the way in for
+            // the keyboard and VoiceOver.
+            if entry.shortcut != nil {
+                Button("Remove Shortcut") { store.mutate(id: id) { $0.shortcut = nil } }
+            }
+            Button("Show Secret…") { showSecret(entry) }
+            Divider()
+            Button("Remove…", role: .destructive) { onRemove() }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 16))
+                .accessibilityLabel("More actions for \(entry.name.isEmpty ? "this code" : entry.name)")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
     }
 
     private func copyCode(_ entry: SSOEntry) {
@@ -149,6 +170,8 @@ struct SSOIcon: View {
             }
         }
         .frame(width: size, height: size)
+        // A white icon needs an edge on a white card.
+        .overlay(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous).strokeBorder(Color.primary.opacity(0.10)))
         .accessibilityHidden(true)
     }
 }
@@ -259,11 +282,12 @@ struct ShortcutChip: View {
             Text("Add Shortcut")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .frame(minWidth: 124, minHeight: 28)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 24)   // as high as a keycap
                 .overlay(Capsule().strokeBorder(Color.secondary.opacity(hovering ? 0.8 : 0.45),
                                                 style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-                .contentShape(Capsule())
+                .frame(minHeight: 28)   // the row and the click area stay as they were
+                .contentShape(Rectangle())
         }
     }
 }
@@ -290,32 +314,50 @@ struct KeyCaps: View {
 
 // MARK: - The code
 
-/// The code now with the time it has left, like an authenticator app. Click the code to copy it.
+/// Draws its content again on every whole second of the clock, which is where a code changes.
+struct CodeClock<Content: View>: View {
+    @ViewBuilder let content: (Date) -> Content
+    /// The countdown runs only while somebody can see it: four of them cost about 30 CPU seconds an hour. The code
+    /// itself still changes on the half minute.
+    @ViewState private var ticking = true
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: ticking ? 1 : TOTP.period)) { content($0.date) }
+            .onReceive(SettingsRouter.shared.seen(.sso)) { ticking = $0 }
+    }
+}
+
+/// The time every code has left: they all change on the same half minute.
+struct CodeCountdown: View {
+    var body: some View {
+        CodeClock { CountdownRing(seconds: max(1, TOTP.secondsRemaining(at: $0))) }
+    }
+}
+
+/// The code now, like an authenticator app. Click to copy it.
 struct CodeReadout: View {
     let secret: String
     @ViewState private var copied = false
 
     var body: some View {
-        // Ticks on whole seconds of the clock, which is where a code changes.
-        TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { ctx in
-            if let code = TOTP.code(secret: secret, at: ctx.date) {
-                HStack(spacing: 10) {
-                    Button {
-                        SecretClipboard.copy(code)
-                        copied = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { copied = false }
-                    } label: {
-                        Text(copied ? "Copied" : String(code.prefix(3)) + " " + String(code.suffix(3)))
-                            .font(.system(size: 20, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(copied ? Color.green : Color.primary)
-                            .frame(minWidth: 108, alignment: .trailing)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Click to copy the current code")
-                    .accessibilityLabel("Current code \(code.map(String.init).joined(separator: " "))")
-                    .accessibilityHint("Activate to copy it")
-                    CountdownRing(seconds: max(1, TOTP.secondsRemaining(at: ctx.date)))
+        CodeClock { date in
+            if let code = TOTP.code(secret: secret, at: date) {
+                Button {
+                    SecretClipboard.copy(TOTP.code(secret: secret) ?? code)   // the code of this moment, not of the last tick
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { copied = false }
+                } label: {
+                    Text(copied ? "Copied" : code.prefix(3) + " " + code.suffix(3))
+                        .font(.system(size: 26, weight: .semibold, design: .rounded).monospacedDigit())
+                        .tracking(copied ? 0 : 1.5)
+                        .foregroundStyle(copied ? Color.green : Color.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("Click to copy the current code")
+                .accessibilityLabel("Current code \(code.map(String.init).joined(separator: " "))")
+                .accessibilityHint("Activate to copy it")
             } else {
                 Text("Invalid secret").foregroundStyle(.red)
             }
@@ -328,17 +370,12 @@ struct CountdownRing: View {
     let seconds: Int
 
     var body: some View {
-        let tint: Color = seconds <= 5 ? .red : (seconds <= 10 ? .orange : .secondary)
+        let tint: Color = seconds <= 5 ? .red : (seconds <= 10 ? .orange : .primary)
         ZStack {
             // Inset by half the line so the ring's outer edge is the 30 pt frame, not 3 pt outside it.
             Circle().inset(by: 1.5).stroke(Color.primary.opacity(0.12), lineWidth: 3)
-            Circle()
-                .inset(by: 1.5)
-                .trim(from: 0, to: CGFloat(seconds) / CGFloat(TOTP.period))
-                .stroke(tint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-                // Runs down smoothly, and jumps back to full with the new code instead of sweeping back.
-                .animation(seconds >= 29 ? nil : .linear(duration: 1), value: seconds)
+            RingArc(seconds: seconds, tint: seconds <= 5 ? .systemRed : (seconds <= 10 ? .systemOrange : .controlAccentColor))
+                .allowsHitTesting(false)
             // 11 pt: Apple's smallest Mac text is 10 pt. Centred by the ink of the digits, not by their
             // advance box: a "1" has its ink left of the middle of its box, so "12" looked pushed off.
             Text("\(seconds)")
@@ -357,5 +394,55 @@ struct CountdownRing: View {
         let font = base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: 11) } ?? base
         let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
         return CTLineGetImageBounds(line, nil).midX - CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) / 2
+    }
+}
+
+/// The part of the ring that runs down, moved by Core Animation: as a SwiftUI animation that starts again every second
+/// it never ended, and SwiftUI laid the whole window out on every frame, also hidden (half a core, report #15).
+struct RingArc: NSViewRepresentable {
+    let seconds: Int
+    let tint: NSColor
+
+    func makeNSView(context: Context) -> ArcView { ArcView(frame: .zero) }
+    func updateNSView(_ view: ArcView, context: Context) { view.show(seconds, tint) }
+
+    final class ArcView: NSView {
+        private let arc = CAShapeLayer()
+        private(set) var shown: Int?
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            arc.fillColor = nil
+            arc.lineWidth = 3
+            arc.lineCap = .round
+            layer?.addSublayer(arc)
+        }
+        required init?(coder: NSCoder) { fatalError("not used") }
+
+        override func layout() {
+            super.layout()
+            guard bounds.width > 3 else { return }
+            // From the top, clockwise; inset by half the line, like the grey ring under it.
+            let path = CGMutablePath()
+            path.addArc(center: CGPoint(x: bounds.midX, y: bounds.midY), radius: bounds.width / 2 - 1.5,
+                        startAngle: .pi / 2, endAngle: -.pi * 3 / 2, clockwise: true)
+            arc.path = path
+        }
+
+        func show(_ seconds: Int, _ tint: NSColor) {
+            guard seconds != shown else { return }
+            // Runs down smoothly, and jumps to a new code or after a rest instead of sweeping there.
+            let jump = shown != seconds + 1 || seconds >= 29
+            shown = seconds
+            if jump { arc.removeAllAnimations() }
+            CATransaction.begin()
+            CATransaction.setDisableActions(jump)
+            CATransaction.setAnimationDuration(1)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .linear))
+            arc.strokeEnd = CGFloat(seconds) / CGFloat(TOTP.period)
+            effectiveAppearance.performAsCurrentDrawingAppearance { arc.strokeColor = tint.cgColor }
+            CATransaction.commit()
+        }
     }
 }

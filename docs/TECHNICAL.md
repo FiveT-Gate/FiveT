@@ -3,15 +3,18 @@
 One-click FortiGate SSL-VPN, OpenVPN, V2Ray and Outline from the macOS menu bar. Native Swift app, no FortiClient needed.
 This is the technical guide to the Mac app. FiveT also has a Windows app, documented in [windows/README.md](../windows/README.md).
 
-Click the shield icon in the menu bar, click a connection name, and you are connected.
-Click it again to disconnect. The icon shows the state:
+Click the FiveT icon in the menu bar, click a connection name, and you are connected.
+Click it again to disconnect. The icon shows the state (this is the Disguise; Settings → **General** → **Menu Bar Icon**
+has seven more: Guard Cat, Ghost, Ninja, Submarine, Five Dots, Five Bars and Cypress, each with the same six states):
 
 | Icon | Meaning |
 |------|---------|
-| outline shield | not connected |
-| animated shield | connecting / disconnecting |
-| shield with check mark | connected |
-| red shield with ! | last attempt failed (open the menu to read why) |
+| hollow glasses and moustache | not connected |
+| animated: fills in piece by piece | connecting / disconnecting |
+| solid glasses and moustache | connected |
+| one dark lens, standing still | waiting for the network or for the next try |
+| one lens is a magnifying glass | Windscribe or ExpressVPN is scanning |
+| red, crossed-out lenses | last attempt failed (open the menu to read why) |
 
 ## How it works
 
@@ -39,11 +42,11 @@ Click it again to disconnect. The icon shows the state:
 
 ## First-time setup (works while another VPN is on)
 
-1. Open **/Applications/FiveT.app**. A shield icon appears in the menu bar (top right). On a Mac where
+1. Open **/Applications/FiveT.app**. The FiveT icon appears in the menu bar (top right). On a Mac where
    FiveT was never set up, Settings opens by itself on the **General** tab.
 2. Click **Set Up FiveT** and type your Mac password. That is all: openfortivpn comes with the app.
 
-Closed Settings first? The shield menu shows **Set Up FiveT…**, and clicking a connection sets FiveT up
+Closed Settings first? The FiveT menu shows **Set Up FiveT…**, and clicking a connection sets FiveT up
 (one password prompt) and then connects. Updating from 1.17 or older: FiveT's internal name changed in 1.18,
 so the helper needs the same one-time step; until then the menu shows **Set Up FiveT…** and connecting says so.
 
@@ -77,12 +80,12 @@ parts a VPN client never uses, and the app's binary is stripped;
 A FortiGate gateway may not answer while another VPN that takes all of the Mac's traffic is on, so switch it off for this check.
 
 1. Turn the other VPN off.
-2. Click the shield → click **Office**. The icon animates for a few seconds, then shows a check mark.
+2. Click the FiveT icon → click **Office**. The icon animates for a few seconds, then is solid.
    The menu line reads `Office — Connected 0:05` and keeps counting.
 3. Open something that only works on the Office network to confirm.
-4. Click the shield → click **Office** again. The icon returns to the outline shield.
+4. Click the FiveT icon → click **Office** again. The icon is hollow again.
 5. Repeat steps 2–4 for **Lab**.
-6. Whatever happened, open shield → **Settings** → **General** tab → **Copy Diagnostics**. Turn the other VPN back on and
+6. Whatever happened, open the FiveT icon → **Settings** → **General** tab → **Copy Diagnostics**. Turn the other VPN back on and
    paste the clipboard text into your bug report. It contains the setup checks and the last log lines, never the passwords.
 
 ## One VPN at a time, next to Forti
@@ -95,9 +98,9 @@ VPN's: connecting, disconnecting or losing a Forti connection never lifts or set
 
 ## Forti: company networks only
 
-A Forti connection's **Use Forti only for company networks** switch (on by default since 2026-12-04, also for connections saved before it existed) is for gateways that send
+Forti carries only the company's networks, always (it was a switch until 2026-12-24). This matters for gateways that send
 all traffic through the company (no split routes), which breaks Google and AI sites when the company's exit is
-filtered. With it on, openfortivpn gets `half-internet-routes = 1`, so the Mac's default route is never replaced
+filtered. openfortivpn gets `half-internet-routes = 1`, so the Mac's default route is never replaced
 and a full tunnel shows up as `0.0.0.0/1` + `128.0.0.0/1` on the ppp interface. A second after the tunnel is up,
 `captureNetwork` has the helper (v11, `company-routes <pppN> <network>...`) add 10.0.0.0/8, 172.16.0.0/12,
 192.168.0.0/16 and a /32 for each public DNS server the gateway sent to that interface, then delete the two half
@@ -107,7 +110,7 @@ end with the interface. Split routes the gateway sends are used as they are.
 DNS is the part that matters in practice (live test 2026-12-04: both test gateways were split tunnel). pppd publishes
 the company's DNS as a supplemental resolver for every name (`SupplementalMatchDomains: ""`, order 100000), which
 outranks the network's and even a V2Ray tunnel's DNS: one company DNS filtered YouTube (even with a VPN up), another
-answered AI sites with a company proxy. With the switch on, the helper (`dns-forward <pppN>`) points that same entry at
+answered AI sites with a company proxy. The helper (`dns-forward <pppN>`) points that same entry at
 `SmartDNS` (127.0.0.1:5354, a forwarder in FiveT; port 53 needs root). For each name it asks the company DNS (A record,
 decision cached a minute) and uses the company's answer only when it falls inside that Forti's routes; else the reply
 of the primary service's DNS (the VPN's, else the network's). A short list of international services
@@ -178,7 +181,7 @@ passwords, so enter the password (and the TOTP secret, if the login needs one) f
 When a connected VPN drops on its own (Wi-Fi change, sleep, gateway hiccup), FiveT reconnects in the
 background: first after 2 seconds, then every 10, 20, 30 … up to 60 seconds, until it is back. The
 menu line reads `Office — Connection lost, retrying in 10s (try 2)…` meanwhile; the icon holds still
-during that wait (a half shield when no other tunnel is up) and animates only while an attempt is running.
+during that wait (one dark lens when no other tunnel is up) and animates only while an attempt is running.
 It stops retrying if the login is rejected (so a changed password can never lock the account), when the
 gateway reaches the failed-login limit (below), or when you click the connection to disconnect. A manual
 disconnect never reconnects by itself. FiveT always runs openfortivpn with `persistent = 0`: openfortivpn's
@@ -199,8 +202,7 @@ network's router, and would go on saying "connected" for minutes. The menu line 
 `Office — Network changed, retrying in 2s (try 1)…` meanwhile. A short Wi-Fi drop that keeps the
 address, or a roam to another access point of the same network, leaves the tunnel alone; tunnels whose
 address is still there get one watchdog probe instead, since they rode on the old network.
-The switch is in Settings → General → "Reconnect when the connection drops". With it off, a tunnel whose
-network is gone is disconnected instead, and the menu says why.
+Reconnecting is always on; there is no switch.
 
 A tunnel can also die quietly: after a sleep or a network change, pppd keeps saying "connected" while
 nothing gets through, until the gateway times the session out many minutes later. The watchdog catches
@@ -208,8 +210,7 @@ this: every 20 seconds it sends one DNS question to the gateway's own DNS server
 (any reply counts, even "no such name"; when DNS gets no answer, a ping to that server counts too, since
 some Macs filter every DNS question, e.g. NordVPN Threat Protection). Three silent probes in a row, about a minute, and the tunnel is
 torn down and reconnected. The menu line shows `Office — Connected 12:03 · not answering for 40s` while
-it is deciding, and `get_status` reports `health`. Switch: Settings → General → "Reconnect when the tunnel
-stops answering".
+it is deciding, and `get_status` reports `health`. Always on; there is no switch.
 
 Sleep (a closed lid, or a locked Mac that goes to sleep) is where this happens most: the gateway drops a
 session that has been idle for a few minutes, and the network on the way discards the Mac's packets
@@ -246,6 +247,14 @@ plug-ins and without the management interface**, licenses in `Contents/Resources
   (helper `dns-set`: the tunnel is the Mac's primary network service, as pppd does), so the local
   network's resolver, which may answer differently, is not asked. Removed at disconnect, at quit, and at
   the next launch after a crash.
+- **DNS next to NetBird** (`TunnelDNS.swift`; V2Ray, Outline, WireGuard and OpenVPN): `dns-set` also moves the default
+  route from Wi-Fi to the tunnel. NetBird ties its connections to the card of that route and rebuilds them all when it
+  moves, about 14 s without the company's DNS at each start and end of a VPN. So while NetBird is connected the helper
+  (v20, `dns-set-lan`) names the Wi-Fi or Ethernet card and its router in FiveT's service instead: only the DNS changes,
+  and the tunnel's own more exact routes carry the traffic, as with `wg-quick`. NetBird's own traffic then goes straight
+  over the line, not through the VPN. FiveT uses `dns-set` by itself when the VPN's DNS server has a public address (a name
+  sent around the VPN would get an answer too, so nobody would notice), with two networks at once, when macOS does not take
+  the service, when the network goes away, and when the first check on a network fails and passes with `dns-set`.
 - FiveT leaves other VPN apps alone: connecting a FortiGate connection does not touch an OpenVPN that is up.
 
 ## V2Ray and Outline connections
@@ -260,8 +269,15 @@ gets through the server.
 - **How names are looked up:** a server given by name (`upload.example.com`, as most keys are) is looked up
   once with the Mac's own DNS *before* the tunnel starts, and Xray is given the answer. Left to Xray it
   asked through the tunnel, which needs the server it is looking for, and never connected. The Mac's other
-  names are asked of Xray's DNS over **TCP** through the server (`tcp://1.1.1.1`, `tcp://8.8.8.8`), because
+  names are asked of Xray's DNS over **TCP** through the server (`tcp://8.8.8.8`, then `tcp://1.1.1.1`), because
   Xray 26.10 on macOS 27 cannot bind a UDP socket to the Wi-Fi (`falied to set interface`).
+  `.ir` names are asked of the network's own DNS first (Bypass Iranian Websites); when it says nothing for 2.5 s
+  (`V2RayConfig.iranianDNSWait`), through the server, which fits in the 4.5 s FiveT's smart DNS waits.
+- **Lookups and source ports:** Xray's TUN knows a UDP exchange by the Mac's port alone and keeps it 5 minutes, so a lookup
+  from a port another program had just used got no answer, or one from the wrong server's address. The Mac's lookups are
+  now forgotten after 10 to 20 s (policy level `lookupLevel`), and smart DNS asks from ports 32768 to 49151, which macOS
+  gives to no program by itself. Left over: without a Forti or NetBird connection the Mac asks Xray itself, from any port, so
+  a port last used for other UDP can still cost one lookup, until macOS asks again.
 - **UDP:** apart from DNS, UDP from the Mac is dropped inside the tunnel (the log says `[tun -> block]`):
   with that same limit it would loop back into the TUN. Web, mail and chat use TCP and are unaffected;
   browsers fall back from QUIC to TCP; calls that need UDP do not work through a V2Ray connection yet.
@@ -286,6 +302,9 @@ gets through the server.
   firewall does not recognise Shadowsocks (they are the first bytes of the connection's salt). Xray does not
   send them, so such a key is an ordinary Shadowsocks connection: it should connect on networks that allow
   Shadowsocks and not on one that blocks it, and the import says so. Not tested against a real prefixed key.
+- **Block Ads and Trackers** (on by default): names on `adblock.dat` (HaGeZi's Multi LIGHT and PersianBlocker, merged by
+  `Tools/adblock.py`) get "no such name" from Xray's DNS answer to the Mac, and a connection that names one in its TLS
+  hello is dropped. Ads that come from the same server as the content (YouTube) are not caught.
 - **Safety:** a connection keeps only its server (an Xray outbound); FiveT builds the rest of the config, and
   the root helper re-checks it with the JavaScript that ships with macOS (only a TUN in, only servers,
   direct, block and DNS out, no file names, no ports) and hands Xray the re-written text.
@@ -344,9 +363,10 @@ FiveT is also an **MCP server** (Model Context Protocol), so an AI assistant suc
 Claude Code or Cursor can check the VPN status, connect, disconnect, read the log and diagnose
 DNS/reachability problems, for example "connect to Office and tell me when it is up".
 
-Shield → **Settings** → **General** → **MCP** (a section that folds out):
+FiveT icon → **Settings** → **General** → **MCP** (a section that folds out):
 
-- The switch **Let AI assistants control FiveT** turns the server on or off (on by default).
+- The switch **Let AI assistants control FiveT** turns the server on or off (on by default). Off and on again also
+  brings back a server that no longer answers.
 - **Add FiveT to: Claude Desktop / Claude Code / Cursor** registers FiveT in that assistant with one
   click. Restart the assistant afterwards. For any other MCP client, **Copy JSON** copies the entry to
   paste into its settings; the command it runs is `/Applications/FiveT.app/Contents/MacOS/FiveT --mcp`.
@@ -355,7 +375,7 @@ Shield → **Settings** → **General** → **MCP** (a section that folds out):
 |------|--------------|
 | `get_status` | state, connection, uptime, last error, and once connected: interface, tunnel IP, DNS servers, search domains, pushed routes, split-DNS state; `sessions` lists every active tunnel, `active_connections` their names |
 | `list_connections` | saved connections with gateway, user, OTP mode, DNS domains, last connected time, last error, `failed_logins` / `login_limit_reached` (see [Failed logins](#failed-logins)) and each one's state (never passwords) |
-| `connect` | `{name, timeout_seconds=60, wait=true}` — adds a tunnel next to the ones already up; idempotent (`already_connected` with uptime); waits until the tunnel is up or failed; `wait:false` returns `started`; `certificate_review_needed` when the gateway's certificate needs the user's review in FiveT's menu (no tool can trust one); `login_limit_reached` after failed logins to that gateway: nothing was sent, never retry |
+| `connect` | `{name, timeout_seconds=60, wait=true}` — one VPN (OpenVPN, WireGuard, V2Ray, Outline) is up at a time, next to Forti connections and NetBird: another VPN that is up is disconnected first; idempotent (`already_connected` with uptime); waits until the tunnel is up or failed; `wait:false` returns `started`; `certificate_review_needed` when the gateway's certificate needs the user's review in FiveT's menu (no tool can trust one); `login_limit_reached` after failed logins to that gateway: nothing was sent, never retry |
 | `disconnect` | `{name}` stops that one tunnel and leaves the others up; without `name` stops them all; waits until down |
 | `get_log` | `{lines, level=info, connection, since, grep}` — event lines by default, `level:"debug"` for openfortivpn chatter |
 | `get_diagnostics` | the same text as Copy Diagnostics |
@@ -363,21 +383,25 @@ Shield → **Settings** → **General** → **MCP** (a section that folds out):
 | `check_reachability` | `{host, port=443}` — DNS both ways, route check, TCP connect, plain-language diagnosis |
 | `fetch_direct` | `{url, timeout_seconds=15}` — one HTTP(S) request over Wi-Fi/Ethernet around the VPN (curl `--interface`); status, remote IP, timings, headers; the VPN and the rest of the Mac are untouched |
 | `smart_connect` | `{goal, sites[], connect=true, timeout_seconds=180}` — tests every VPN switched on in Smart Connect for a goal (call, gaming, video, streaming, download, upload, chatbot, dev, work, social, general, or the user's words; extra `sites` must open), connects the best, or only ranks with `connect:false`; each goal has its own tests (real site fetches judged by status, a Cloudflare challenge counts as open; exit country; round trip, jitter and loss on one kept connection; bufferbloat under a download; worst of 3 downloads; multi-stream download/upload), listed in `methods` of the reply; returns outcome, best, methods, ranking |
-| `get_settings` | the switches: `kill_switch`, `bypass_iranian_websites`, `failover`, `apps_only`, `vpn_apps`, `auto_reconnect`, `watchdog`, `show_name_in_menu_bar` |
-| `set_settings` | only the switches given; `vpn_apps` replaces the whole list. **Lowering protection asks you first** (below) |
+| `get_data_usage` | `{days=7}` — megabytes each VPN carried, by day; totals only, no sites (not for apps-only VPNs, Windscribe, Express, NetBird) |
+| `get_settings` | the switches: `kill_switch`, `anti_ban_claude`, `anti_ban_chatgpt`, `block_ads_and_trackers`, `bypass_iranian_websites`, `bypass_domains`, `open_filtered_sites_directly`, `detailed_log`, `direct_proxy`, `show_name_in_menu_bar`; `smart_connect_vpns` (each VPN: takes part or not); `failover`, `auto_reconnect` and `watchdog` (always on); `share_vpn` (to read only); the network the Mac is on and its rules |
+| `set_network_rule` | `{action, vpn, network, network_name}` — what FiveT does by itself when the Mac comes to a network: Smart Connect, one VPN, or VPN off (**asks you first**); `get_settings` lists the rules |
+| `set_settings` | only the switches given; `smart_connect_vpns` takes `{"Germany": false}` and leaves the other VPNs as they are. **Lowering protection asks you first** (below) |
 | `unblock_internet` | lifts a kill switch block, **after you say yes in a dialog** |
 | `export_settings`, `import_settings` | `{path}` — write or read a `.fivet` backup of all connections and settings, **after you say yes in a dialog** |
 
-**Lowering protection needs your yes.** When an assistant asks to turn the kill switch off, send only chosen apps
-through the VPN, send Iranian websites around the VPN, or lift a kill switch block, FiveT asks you in a dialog on
-the Mac; if you decline, nothing changes. Turning protection on needs no question. A backup file holds passwords and
+**Lowering protection needs your yes.** When an assistant asks to turn the kill switch, Anti Ban or Block Ads and
+Trackers off, send Iranian websites around the VPN, open some filtered sites directly, open the direct proxy, or lift a
+kill switch block, FiveT asks you in a dialog on the Mac; if you decline, nothing changes. The detailed log asks only
+while packet traces are on, because the two together write the sites you open into the log. Turning protection on needs no question. A backup file holds passwords and
 one-time-code secrets, so exporting or importing one always asks, and no password is ever returned in a reply.
 
 `connect` and `disconnect` report the real outcome (or the error). Every call is written to the log.
 
 How it works: FiveT.app listens on a Unix socket, `~/Library/Application Support/fivet/mcp.sock`
 (mode 0600, so only your own account can use it). `FiveT --mcp` is a small bridge that the assistant
-launches; it forwards stdin/stdout to that socket and starts FiveT.app first if it is not running.
+launches; it forwards stdin/stdout to that socket and starts FiveT.app first if it is not running. The server speaks
+protocol versions 2024-11-05 to 2025-11-25 (with `initialize`) and 2026-07-28 (without it, `server/discover`).
 
 ## Command line
 
@@ -434,7 +458,7 @@ the connection's extra options with the values of anything that could be a secre
 
 ## Editing connections
 
-Shield → **Settings** → **Forti** tab (OpenVPN connections are on the **VPN** tab next to it). Select a connection to edit its name, gateway, port, realm,
+FiveT icon → **Settings** → **Forti** tab (OpenVPN connections are on the **VPN** tab next to it). Select a connection to edit its name, gateway, port, realm,
 username, password and one-time-code mode. Press **+** to add one, **−** to remove. Changes save immediately.
 
 Text pasted into these fields is cleaned as it lands: blank lines go (a field shows only the first line of a
@@ -465,10 +489,10 @@ The name must be exactly the one in the menu (upper/lower case does not matter; 
 page can open a link too (browsers ask first), so a link that would connect always asks **Connect to Office?**
 (there is no "always allow"). Links
 never change settings, start FiveT's setup, trust a certificate or show a secret; a wrong name turns the
-shield red with a fixed message, and the log says which name was asked for.
+icon red with a fixed message, and the log says which name was asked for.
 
 The **General** tab has the setup status, "Start FiveT at login", the reconnect switches, "Show the connection
-name in the menu bar", VPN Settings (Kill Switch, VPN for Chosen Apps, Bypass Iranian Websites), updates, MCP,
+name in the menu bar", VPN Settings (Kill Switch, Bypass Iranian Websites, Open Some Filtered Sites Directly, Block Ads and Trackers), Anti Ban (Claude, ChatGPT), updates, MCP,
 Backup and troubleshooting.
 
 ## Files
@@ -486,8 +510,8 @@ Backup and troubleshooting.
 | OpenVPN shipped with FiveT (licenses in `Contents/Resources/openvpn-licenses`) | `FiveT.app/Contents/Helpers/openvpn` |
 | FiveT's root-owned copy of OpenVPN | `/Library/PrivilegedHelperTools/app.fivet.openvpn/` |
 | Xray shipped with FiveT (V2Ray, Outline; licenses in `Contents/Resources/xray-licenses`) | `FiveT.app/Contents/Helpers/xray` |
-| FiveT's root-owned copy of Xray and its address list | `/Library/PrivilegedHelperTools/app.fivet.xray/` |
-| A full tunnel's DNS (while connected) | dynamic store `State:/Network/Service/app.fivet.ovpn-…` |
+| FiveT's root-owned copy of Xray, its address list and its ad list | `/Library/PrivilegedHelperTools/app.fivet.xray/` |
+| A full tunnel's DNS (while connected) | dynamic store `State:/Network/Service/app.fivet.ovpn-…`, `…v2ray-…` |
 | Split-DNS files (while connected) | `/etc/resolver/<domain>` |
 | MCP socket (AI assistants) | `~/Library/Application Support/fivet/mcp.sock` |
 | Release key (release Mac only) | login keychain: "FiveT update signing key", "FiveT update test key" |
@@ -499,7 +523,7 @@ Replace that file and run `./build.sh --install`. The build reshapes it to Apple
 grid automatically: it scales the art to 824/1024 of the canvas, masks it with the system's
 continuous-corner squircle, adds a soft shadow, and writes every size from 16 to 1024.
 The two smallest sizes are cropped in on the upper part of the art so they stay readable in
-Finder lists. The menu bar keeps its own shield symbol, which has to stay a flat one-colour
+Finder lists. The menu bar has its own icon (`Sources/fivet/MenuBarIcon.swift`), which has to stay a flat one-colour
 shape so it adapts to light and dark menu bars.
 
 ## The install window (disk image)

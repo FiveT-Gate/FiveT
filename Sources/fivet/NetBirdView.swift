@@ -6,13 +6,7 @@ import UniformTypeIdentifiers
 struct NetBirdRow: View {
     @ObservedObject var nb: NetBird
     var body: some View {
-        HStack(spacing: 8) {
-            WindscribeMark(size: 16, resource: NetBird.logoResource)
-            Text("NetBird").lineLimit(1)
-            Spacer(minLength: 0)
-            Circle().fill(nb.busy != nil ? Color.orange : nb.connected ? Color.green : Color.secondary.opacity(0.4)).frame(width: 8, height: 8)
-        }
-        .padding(.vertical, 3)   // the same air as the other rows
+        SidebarRow(id: NetBird.rowID, title: "NetBird", status: nb.busy != nil ? .busy : nb.connected ? .on : .off)
         .help("Built in: drives the NetBird app on this Mac and types its login for you. It cannot be removed.")
     }
 }
@@ -31,24 +25,22 @@ struct NetBirdPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            Form {
-                if !nb.installed {
-                    Section {
-                        Text("NetBird is not installed on this Mac. Install the NetBird app, sign in there once, then come back.")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                        Button("Download NetBird…") { NSWorkspace.shared.open(URL(string: "https://docs.netbird.io/get-started/install/macos")!) }
-                    }
-                } else {
+            if !nb.installed {
+                EmptyPage(symbol: "arrow.down.app", title: "NetBird Is Not Installed", text: "Install the NetBird app, sign in there once, then come back.") {
+                    Button("Download NetBird…") { NSWorkspace.shared.open(URL(string: "https://docs.netbird.io/get-started/install/macos")!) }
+                        .buttonStyle(.borderedProminent)
+                }
+            } else {
+                Form {
                     if nb.connected, let s = nb.state { details(s) }
                     loginSection
                     Section("Session") {
-                        Toggle("Keep me logged in", isOn: $nb.account.keepLoggedIn)
-                        Text("FiveT renews the login before it ends, and logs in again by itself if it has ended, while FiveT is running.")
-                            .font(.subheadline).foregroundStyle(.secondary)
+                        ExplainedToggle("Keep me logged in", detail: "FiveT renews the login before it ends, and logs in again by itself if it has ended, while FiveT is running.",
+                                        isOn: $nb.account.keepLoggedIn)
                     }
                 }
+                .formStyle(.grouped)
             }
-            .formStyle(.grouped)
         }
         .task { await nb.refresh(); lastGoodSecret = nb.account.totpSecret }
     }
@@ -56,39 +48,11 @@ struct NetBirdPanel: View {
     // MARK: Header
 
     private var header: some View {
-        HStack(spacing: 12) {
-            WindscribeMark(size: 44, resource: NetBird.logoResource)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("NetBird").font(.title2.weight(.semibold))
-                HStack(spacing: 6) {
-                    if let busy = nb.busy {
-                        ProgressView().controlSize(.mini)
-                        Text(busy).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                    } else {
-                        Circle().fill(nb.connected ? Color.green : Color.secondary.opacity(0.4)).frame(width: 8, height: 8)
-                        Text(nb.summary).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                }
-            }
-            Spacer(minLength: 8)
-            if nb.installed { connectButton }
-        }
-        .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
-    }
-
-    @ViewBuilder private var connectButton: some View {
-        if nb.busy != nil {   // a click stops what is running, like the other Connect buttons
-            Button { nb.cancel() } label: {
-                HStack(spacing: 6) { ProgressView().controlSize(.small).environment(\.colorScheme, .dark); Text("Stop") }.frame(minWidth: 110)
-            }
-            .buttonStyle(.borderedProminent).controlSize(.large)
-            .help("Click to stop")
-        } else if nb.connected {
-            Button { nb.disconnect() } label: { Label("Disconnect", systemImage: "xmark.circle").frame(minWidth: 110) }
-                .controlSize(.large)
-        } else {
-            Button { nb.connect() } label: { Label("Connect", systemImage: "power").frame(minWidth: 110) }
-                .buttonStyle(.borderedProminent).controlSize(.large)
+        let status: StatusDot.Kind = nb.busy != nil ? .busy : nb.connected ? .on : .off
+        return PanelHeader(title: "NetBird", status: nb.busy ?? nb.summary, dot: status, busy: nb.busy != nil) {
+            ConnectionMark(id: NetBird.rowID, size: 44)
+        } actions: {
+            if nb.installed { ConnectButton(status: status, connect: { nb.connect() }, stop: { nb.cancel() }, disconnect: { nb.disconnect() }) }
         }
     }
 
@@ -99,8 +63,12 @@ struct NetBirdPanel: View {
             if !s.address.isEmpty { LabeledContent("Address") { Text(s.address).textSelection(.enabled) } }
             if !s.name.isEmpty { LabeledContent("Name") { Text(s.name).textSelection(.enabled) } }
             if !s.peers.isEmpty { LabeledContent("Peers connected", value: s.peers) }
-            if let end = s.sessionEnds { LabeledContent("Login ends") { Text(end, format: .dateTime.weekday().hour().minute()) } }
-            Button("Log in Again Now") { nb.renew() }.disabled(!nb.account.complete || nb.busy != nil)
+            LabeledContent(s.sessionEnds == nil ? "Login" : "Login ends") {
+                HStack {
+                    if let end = s.sessionEnds { Text(end, format: .dateTime.weekday().hour().minute()) }
+                    Button("Log In Again") { nb.renew() }.disabled(!nb.account.complete || nb.busy != nil)
+                }
+            }
         }
     }
 
@@ -110,10 +78,7 @@ struct NetBirdPanel: View {
             HStack {
                 if showPassword { TextField("Password", text: $nb.account.password) } else { SecureField("Password", text: $nb.account.password) }
                 if !nb.account.password.isEmpty {
-                    Button(showPassword ? "Hide" : "Show…") {
-                        if showPassword { showPassword = false; return }
-                        LocalAuth.confirm("show the password") { ok, why in showPassword = ok; revealError = why }
-                    }
+                    RevealButton(what: "the password", shown: $showPassword, error: $revealError)
                 }
             }
             HStack {
@@ -123,10 +88,7 @@ struct NetBirdPanel: View {
                     SecureField("TOTP secret", text: $nb.account.totpSecret)
                 }
                 if !nb.account.totpSecret.isEmpty {
-                    Button(showSecret ? "Hide" : "Show…") {
-                        if showSecret { showSecret = false; return }
-                        LocalAuth.confirm("show the TOTP secret") { ok, why in showSecret = ok; revealError = why }
-                    }
+                    RevealButton(what: "the TOTP secret", shown: $showSecret, error: $revealError)
                 }
             }
             // Pasting an otpauth:// link (what a QR code holds) into the field takes the secret out of it.

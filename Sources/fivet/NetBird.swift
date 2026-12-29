@@ -42,7 +42,11 @@ final class NetBird: ObservableObject {
 
     @Published var account: Account { didSet { if account != oldValue { save() } } }
     /// nil until NetBird has answered once, or when its service is not running.
-    @Published private(set) var state: State?
+    @Published private(set) var state: State? {
+        didSet { connectingSince = state?.connecting == true ? connectingSince ?? ProcessInfo.processInfo.systemUptime : nil }
+    }
+    /// The uptime when it began to connect, by itself or asked to; nil when it is not connecting.
+    private(set) var connectingSince: TimeInterval?
     @Published private(set) var asked = false
     @Published private(set) var busy: String?
     /// The menu bar icon blinks while this is true: a Connect, Disconnect or login the user asked for (not the quiet renewal FiveT does by itself).
@@ -104,6 +108,74 @@ final class NetBird: ObservableObject {
         }.value
     }
 
+    /// The host names of NetBird's own servers (management, signal, relays) in `netbird status --json`.
+    nonisolated static func serverHosts(_ json: String) -> [String] {
+        guard let data = json.data(using: .utf8), let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [] }
+        var urls = ["management", "signal"].compactMap { (o[$0] as? [String: Any])?["url"] as? String }
+        urls += ((o["relays"] as? [String: Any])?["details"] as? [[String: Any]] ?? []).compactMap { $0["uri"] as? String }
+        // "rels://host:443", "stun:host:3478", "https://host:443": the part between the scheme and the port.
+        let hosts = urls.compactMap { u -> String? in
+            let rest = u.split(separator: ":", maxSplits: 1).last.map { $0.drop(while: { $0 == "/" }) } ?? ""
+            let host = rest.split(separator: ":").first.map(String.init) ?? ""
+            return host.range(of: "^[A-Za-z0-9][A-Za-z0-9.-]*$", options: .regularExpression) != nil ? host.lowercased() : nil
+        }
+        return Array(Set(hosts)).sorted()
+    }
+
+    /// What to ask NetBird's own DNS to see it answer (beta log): its address, the last usable one of the NetBird network
+    /// (100.92.255.254 in 100.92.0.0/16), and the first company domain it serves. NetBird's "available" flag stays "0/2"
+    /// for a minute after a wake while the DNS answers fine (2026-12-19), so the beta log asks for real.
+    nonisolated static func dnsProbe(_ json: String) -> (server: String, host: String)? {
+        guard let data = json.data(using: .utf8), let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let cidr = o["netbirdIp"] as? String,
+              let host = (o["dnsServers"] as? [[String: Any]])?.lazy.compactMap({ ($0["domains"] as? [String])?.first }).first
+        else { return nil }
+        let parts = cidr.split(separator: "/").map(String.init)
+        guard parts.count == 2, NetTools.isIPv4(parts[0]), let bits = Int(parts[1]), (8...30).contains(bits) else { return nil }
+        let ip = parts[0].split(separator: ".").reduce(UInt32(0)) { $0 << 8 | UInt32($1)! }
+        let last = (ip | (UInt32.max >> UInt32(bits))) - 1
+        return ([24, 16, 8, 0].map { String(last >> UInt32($0) & 255) }.joined(separator: "."), host)
+    }
+
+    /// How many of NetBird's DNS server groups answer, as "available/total" (beta log).
+    nonisolated static func dnsHealth(_ json: String) -> String? {
+        guard let data = json.data(using: .utf8), let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let groups = o["dnsServers"] as? [[String: Any]], !groups.isEmpty else { return nil }
+        return "\(groups.filter { ($0["error"] as? String ?? "").isEmpty }.count)/\(groups.count)"
+    }
+
+    /// What NetBird's links to its peers do (beta log). NetBird goes on calling a peer connected while nothing comes from it.
+    struct Link: Equatable {
+        var peers: String               // connected/total
+        var silent: Int                 // connected, but no WireGuard handshake for `silentAfter` s
+        var relayed: Int
+        var handshake: Int?             // age in seconds of the newest one
+        var received: Int
+        var relays: String              // available/total
+        var management: Bool, signal: Bool
+        var allSilent: Bool { silent > 0 && peers.hasPrefix("\(silent)/") }
+    }
+    /// WireGuard shakes hands every 2 minutes while anything is sent, and gives a session up after 3.
+    static let silentAfter = 180
+
+    nonisolated static func link(_ json: String, now: Date = Date()) -> Link? {
+        guard let data = json.data(using: .utf8), let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let peers = o["peers"] as? [String: Any], let all = peers["details"] as? [[String: Any]] else { return nil }
+        let up = all.filter { $0["status"] as? String == "Connected" }
+        let ages = up.map { p -> Int in
+            let t = p["lastWireguardHandshake"] as? String ?? ""
+            let at = ISO8601DateFormatter.withFraction.date(from: t) ?? ISO8601DateFormatter().date(from: t)
+            return at.map { Int(now.timeIntervalSince($0)) } ?? .max
+        }
+        let relays = o["relays"] as? [String: Any]
+        func connected(_ key: String) -> Bool { (o[key] as? [String: Any])?["connected"] as? Bool ?? false }
+        return Link(peers: "\(up.count)/\(all.count)", silent: ages.filter { $0 > silentAfter }.count,
+                    relayed: up.filter { $0["connectionType"] as? String == "Relayed" }.count, handshake: ages.filter { $0 < 31_536_000 }.min(),   // "never" is the year 1
+                    received: all.reduce(0) { $0 + ($1["transferReceived"] as? Int ?? 0) },
+                    relays: "\(relays?["available"] as? Int ?? 0)/\(relays?["total"] as? Int ?? 0)",
+                    management: connected("management"), signal: connected("signal"))
+    }
+
     /// Parses `netbird status --json`.
     nonisolated static func parse(_ json: String) -> State? {
         guard let data = json.data(using: .utf8), let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -123,6 +195,7 @@ final class NetBird: ObservableObject {
         let out = await Self.run(["status", "--json"])
         state = out.status == 0 ? Self.parse(out.text) : nil
         asked = true
+        if state?.connected != true, !VPNManager.netbirdServerIPs.isEmpty { DispatchQueue.global(qos: .utility).async { VPNManager.forgetNetBirdServers() } }
     }
 
     // MARK: Connect, disconnect, renew
@@ -137,6 +210,7 @@ final class NetBird: ObservableObject {
         let out = await Self.run(["down"], timeout: 30)
         if out.status != 0 { me.notice = Notice(text: "NetBird did not disconnect: \(out.text.trimmingCharacters(in: .whitespacesAndNewlines))", isError: true) }
         Log.shared.write("NetBird: disconnected")
+        DispatchQueue.global(qos: .utility).async { VPNManager.forgetNetBirdServers() }
     } }
 
     func cancel() { login?.stop(); task?.cancel() }
@@ -215,6 +289,10 @@ final class NetBird: ObservableObject {
             Log.shared.write("NetBird: \(doing) ended with \(p.terminationStatus): \(Self.shortReason(text))", level: .error)
         } else if p.terminationStatus == 0 {
             Log.shared.write("NetBird: \(doing) done")
+            // Up again: its servers go around the V2Ray VPN at once, not at the next 30 s check.
+            DispatchQueue.global(qos: .utility).async {
+                VPNManager.refreshNetBirdServers(askNetwork: FileManager.default.fileExists(atPath: Setup.killSwitchTokenFile))
+            }
         }
     }
 

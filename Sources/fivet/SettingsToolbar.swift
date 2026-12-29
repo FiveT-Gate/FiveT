@@ -11,7 +11,7 @@ final class SettingsToolbar: NSObject, NSToolbarDelegate {
     static let shared = SettingsToolbar()
 
     private static let tabs: [(tab: SettingsTab, title: String)] = [
-        (.connections, "Connections"), (.sso, "SSO"), (.general, "General"),
+        (.connections, "Connections"), (.sso, "SSO"), (.sharing, "Sharing"), (.general, "General"),
     ]
     private static let tabsItem = NSToolbarItem.Identifier("fivet.tabs")
 
@@ -28,6 +28,7 @@ final class SettingsToolbar: NSObject, NSToolbarDelegate {
         window.toolbar = toolbar
         window.toolbarStyle = .unified
         window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true   // the same colour as the page under it, not a shade of its own
         subscription = router.$tab
             .receive(on: DispatchQueue.main)
             .sink { [weak self] tab in

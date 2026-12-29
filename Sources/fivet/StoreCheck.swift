@@ -9,6 +9,7 @@ enum StoreCheck {
         ("one connection FiveT cannot read", #"{"version":1,"connections":[{"kind":"a-kind-from-a-newer-fivet"}]}"#, true),
         ("empty list (old, fine)", #"{"version":1,"connections":[]}"#, false),
         ("oldest format (no settings at all)", "{}", false),
+        ("a menu bar icon only a newer FiveT has", #"{"version":3,"menuBarIcon":"dragon","connections":[]}"#, false),
     ]
 
     /// Parent: one child process for each sample, because ConnectionStore.shared loads its file only once per process.
@@ -39,25 +40,58 @@ enum StoreCheck {
                   ? "the file as it was is kept aside, byte for byte" : "no copy kept, nothing to hide") + ", connections.json readable again")
             if !ok { failed += 1 }
         }
+        failed += logSwitches(exe)
         print(failed == 0 ? "store: all checks passed" : "store: \(failed) check(s) FAILED")
         return failed == 0 ? 0 : 1
     }
 
-    /// Child: only loads the store (the init does the work) and waits for its save.
+    /// Child: loads the store (the init does the work), arms the troubleshooting switches as a launch does, and
+    /// prints their state for `logSwitches()`.
     static func child() -> Int32 {
-        _ = ConnectionStore.shared
+        let st = ConnectionStore.shared
+        st.armLogSwitches()
         Thread.sleep(forTimeInterval: 0.3)   // its log line goes out on a queue
+        let hours = st.verboseLoggingUntil.map { Int(($0.timeIntervalSinceNow / 3600).rounded()) } ?? -1
+        print("switches packets=\(st.verbosePackets) logging=\(st.verboseLogging) hours=\(hours)")
         return 0
+    }
+
+    /// Packet traces whose end time has passed are off after a launch; Detailed log saved on without an end time (a file
+    /// from before 1.34.3.3) stays on and gets its full 24 hours.
+    private static func logSwitches(_ exe: URL) -> Int {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fivet-check-store-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try? Data(#"{"version":3,"verboseLogging":true,"verbosePackets":true,"verbosePacketsUntil":0}"#.utf8)
+            .write(to: dir.appendingPathComponent("connections.json"))
+        let p = Process(), out = Pipe()
+        p.executableURL = exe
+        p.arguments = ["--check-store-child"]
+        p.environment = ["FIVET_DATA_DIR": dir.path, "FIVET_LOG_DIR": dir.appendingPathComponent("log").path]
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { print("FAIL troubleshooting switches: cannot start the check"); return 1 }
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        let ok = text.contains("switches packets=false logging=true hours=24")
+        print((ok ? "PASS " : "FAIL ") + "troubleshooting switches: packet traces past their hour are off at launch, an old Detailed log gets 24 h"
+              + (ok ? "" : " (got: \(text.trimmingCharacters(in: .whitespacesAndNewlines)))"))
+        return ok ? 0 : 1
     }
 
     /// The log keeps events when a flood of debug lines arrives, and a debug read still sees the flood.
     static func runLog() -> Int32 {
         var failed = 0
         func check(_ ok: Bool, _ what: String) { print((ok ? "PASS " : "FAIL ") + what); if !ok { failed += 1 } }
-        // "Use Forti only for company networks": on for a connection saved before the switch existed, kept when saved off.
-        let old = try? JSONDecoder().decode(Connection.self, from: Data(#"{"name":"Old","host":"vpn.example","kind":"fortinet"}"#.utf8))
-        let off = try? JSONDecoder().decode(Connection.self, from: Data(#"{"name":"Off","kind":"fortinet","companyOnly":false}"#.utf8))
-        check(old?.companyOnly == true && off?.companyOnly == false, "company networks only: on by default, off kept")
+        // Forti carries only the company's networks, also for a connection saved with the old switch off.
+        let off = try? JSONDecoder().decode(Connection.self, from: Data(#"{"name":"Off","host":"vpn.example","kind":"fortinet","companyOnly":false}"#.utf8))
+        let config = off.map { VPNManager.openfortivpnConfig($0, password: "pw", otp: nil) } ?? ""
+        let saved = off.flatMap { try? JSONEncoder().encode($0) }.map { String(decoding: $0, as: UTF8.self) } ?? "companyOnly"
+        check(config.contains("half-internet-routes = 1") && !saved.contains("companyOnly"), "company networks only: always, a switch saved off is forgotten")
+        check(ConnectionStore.needsMigration(fileVersion: 1, hasFile: true) && ConnectionStore.needsMigration(fileVersion: nil, hasFile: true)
+              && ConnectionStore.needsMigration(fileVersion: 2, hasFile: true)
+              && !ConnectionStore.needsMigration(fileVersion: 3, hasFile: true) && !ConnectionStore.needsMigration(fileVersion: 1, hasFile: false),
+              "older settings get the one-time changes (v2: kill switch off, Anti Ban for Claude; v3: Open Some Filtered Sites Directly on); a new Mac or a newer file does not")
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fivet-check-log-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let log = Log(directory: dir)

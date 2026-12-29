@@ -58,21 +58,30 @@ final class SubscriptionTests: ObservableObject {
     private func pingAll(_ id: UUID) async {
         let servers = (ConnectionStore.shared.connection(id: id)?.v2rayServers ?? []).filter { !Self.isUDP($0) }
         change(id) { $0.pinging = true; $0.pings = [:] }
+        // Shown together twice a second: every change redraws the whole list, and one redraw per answer froze the
+        // window (158 servers: 2 s in all, up to half a second at a time).
+        var waiting: [String: Int] = [:], shown = Date()
+        func add(_ key: String, _ ms: Int) {
+            waiting[key] = ms
+            guard Date().timeIntervalSince(shown) >= 0.5 else { return }
+            change(id) { $0.pings.merge(waiting) { _, new in new } }
+            waiting = [:]; shown = Date()
+        }
         await withTaskGroup(of: (String, Int).self) { group in
             // 24 at a time: a subscription of hundreds opened that many connections at once, which
             // slowed every answer (the times shown were the crowd's, not the servers').
             var running = 0
             for s in servers {
                 if running >= 24, let (key, ms) = await group.next() {
-                    change(id) { $0.pings[key] = ms }
+                    add(key, ms)
                     running -= 1
                 }
                 group.addTask { (s.key, await V2RayConfig.tcpPing(host: s.host, port: s.port) ?? -1) }
                 running += 1
             }
-            for await (key, ms) in group { change(id) { $0.pings[key] = ms } }
+            for await (key, ms) in group { add(key, ms) }
         }
-        change(id) { $0.pinging = false }
+        change(id) { $0.pings.merge(waiting) { _, new in new }; $0.pinging = false }
     }
 
     /// Quality: ping, then each server that answered (and the UDP ones, which ping cannot reach) measured one

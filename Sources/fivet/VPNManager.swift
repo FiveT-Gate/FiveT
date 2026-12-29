@@ -106,6 +106,7 @@ private final class TunnelSession {
     var certRefused = false           // openfortivpn said it does not accept the certificate: stop reading state
     var certReport: CertReport?       // …and the digest it gave (see processEnded)
     var checkingCert = false          // CertCheck is judging that certificate for this tunnel
+    var lookup = 0                    // raised when a lookup starts, is answered or is given up
     var resolving = false             // V2Ray: the server's name is being looked up; nothing starts a second run meanwhile
     var autoRenewed = false           // a renewal was trusted without asking during this attempt (one only)
     /// Someone clicked Connect (menu, Settings, a review): a certificate question may be put to them
@@ -125,7 +126,17 @@ private final class TunnelSession {
     var restartWhy: String?           // …and the reason the menu gives until it is back (nil: "Connection lost")
     var probing = false               // a watchdog probe is in flight
     var probeFailures = 0             // consecutive watchdog misses
+    var firstMissAt: Date?            // when the current run of misses began (for "silent for N s")
+    var probeMs: [Double] = []        // the last watchdog probe times of a VPN (a miss counts as 9999), for the slow check
+    var slowSince: Date?              // when the current slow spell began (shadow mode: logged, not acted on)
+    var hurried = false               // the user clicked it during this automatic reconnect: the next click stops it
+    var lastProbeAt: Date?            // the last watchdog probe sent (Forti tunnels keep their 20 s pace)
+    var recheckTimer: Timer?          // a VPN that missed one probe is asked again soon (recheckAfterMiss)
+    var lookedUp: [String: [String]] = [:]   // V2Ray: the server names and the addresses this run started with
+    var diedSilently = false          // the watchdog found it dead (no network change, no sleep): one failed retry, then the next VPN
+    var memoryTried: Set<String> = []  // names whose remembered address was tried without the tunnel coming up
     var wakeCheck = false             // the Mac woke since this tunnel came up: the next probe decides alone
+    var quietErrors: [String: (since: Date, skipped: Int)] = [:]   // a repeated Xray error line: logged once a minute
     var resumeAfterWake = false       // a reconnect came due while the Mac was going to sleep: it starts after the wake
     var resumeAsWait = false          // …and it was a wait (a fresh code, another login), not a retry: it stays one
     var watchdogSkipLogged = false    // "nothing inside this tunnel to probe" was logged once
@@ -139,9 +150,11 @@ private final class TunnelSession {
     var reconnectAttempt = 0
     var userRun = false               // its program runs as the user, not through the root helper (apps-only Xray)
     var appProxyPort: Int?            // apps-only mode: the local SOCKS port of this run
-    var failedOver = false            // started by a failover: its first failed try is retried, so the chain can go on
+    var failedOver = false            // started by a failover: when it does not come up, the next VPN gets its turn (FailoverChain)
     var waitingForNetwork = false     // a reconnect is due, but the Mac has no network: retry when it is back
     var lastNetworkLaunch: Date?      // the last reconnect a network change started (at most one per 10 s)
+    var nameNotFound = false          // the last try ended because the server's name was not found: no server was asked for anything
+    var earlyLaunchUsed = false       // …and one more try within those 10 s was given for it
     var pendingNetwork = NetworkInfo()      // filled from openfortivpn lines while connecting
     var installedResolverDomains: [String] = []
     var serverIPs: [String] = []      // OpenVPN, V2Ray: the server's addresses, looked up before the tunnel (kill switch)
@@ -169,6 +182,7 @@ private final class TunnelSession {
         stopTimer?.invalidate(); stopTimer = nil
         waitTimer?.invalidate(); waitTimer = nil
         reconnectTimer?.invalidate(); reconnectTimer = nil
+        recheckTimer?.invalidate(); recheckTimer = nil
     }
 }
 
@@ -188,6 +202,8 @@ final class VPNManager: ObservableObject {
     @Published private(set) var sessions: [VPNStatus] = []
     /// The last failure, shown in the menu until it has been opened once.
     @Published private(set) var lastError: String?
+    /// When a password last went to each OpenVPN's server.
+    private(set) var loginSentAt: [UUID: Date] = [:]
     /// True when the last failure was "sudo needs a password" or an outdated helper.
     @Published private(set) var needsSetup = false
     /// The kill switch is blocking the Mac's internet now (a VPN that carried all traffic is down
@@ -196,10 +212,30 @@ final class VPNManager: ObservableObject {
 
     /// A one-time code this close to the end of its 30 s window is not sent; the next one is used.
     static let totpBoundarySeconds = 4
-    /// Watchdog: one DNS question per tunnel every `watchdogInterval` s; `watchdogFailures`
-    /// misses in a row (about a minute) mean the tunnel is dead and gets reconnected.
-    static let watchdogInterval: TimeInterval = 20
+    /// Watchdog: the timer ticks every `watchdogInterval` s. A VPN (V2Ray, Outline, OpenVPN) is probed at every
+    /// tick, and after a miss again `recheckAfterMiss` s later; a Forti tunnel every `fortiProbeEvery` s, as before.
+    /// `watchdogFailures` misses in a row (`v2rayMisses` for V2Ray, whose probe asks 3 sites at once) mean the
+    /// tunnel is dead and gets reconnected. A dead V2Ray tunnel used to go unnoticed for ~60 s (2026-12-17 journal).
+    static let watchdogInterval: TimeInterval = 10
+    static let fortiProbeEvery: TimeInterval = 20
+    static let recheckAfterMiss: TimeInterval = 5
+    /// A VPN that answers its probes but slowly: real sites time out while the watchdog is content (2026-12-19 22:22-23:30,
+    /// probes 0.8 s median and 20% over 1.5 s against 0.2-0.4 s and under 6% on good days). Shadow mode: a slow spell is
+    /// only logged ("slow.shadow"); the beta review compares the spells with the sites and the user's hand changes
+    /// before anything switches on it.
+    static let slowWindow = 12, slowMedianMs = 700.0, slowOverMs = 1500.0, slowOverCount = 3
+
+    /// Slow or not, from the last `slowWindow` probe times; nil while there are fewer. Ends only once clearly fast again.
+    nonisolated static func isSlow(_ ms: [Double], wasSlow: Bool) -> Bool? {
+        guard ms.count >= slowWindow else { return nil }
+        let last = ms.suffix(slowWindow).sorted()
+        let median = last[last.count / 2], over = last.filter { $0 > slowOverMs }.count
+        return wasSlow ? !(median < slowMedianMs - 100 && over <= 1) : median > slowMedianMs || over >= slowOverCount
+    }
     static let watchdogFailures = 3
+    static let v2rayMisses = 2
+    /// Misses in a row that restart `c`. Pure, for the self-check.
+    nonisolated static func missesToRestart(_ c: Connection) -> Int { c.isV2Ray ? v2rayMisses : watchdogFailures }
 
     /// After a wake, the probe waits this long for Wi-Fi to come back.
     static let wakeProbeDelay: TimeInterval = 8
@@ -210,7 +246,7 @@ final class VPNManager: ObservableObject {
     static let offlineRetryInterval: TimeInterval = 120
     /// A network change starts a session's reconnect at most this often (a flapping Wi-Fi would
     /// otherwise bypass the back-off).
-    static let networkLaunchSpacing: TimeInterval = 10
+    nonisolated static let networkLaunchSpacing: TimeInterval = 10
 
     /// Set by AppDelegate: shows Review New Certificate… for a connection whose certificate question
     /// came from a click, so the person who clicked gets it at once.
@@ -220,6 +256,8 @@ final class VPNManager: ObservableObject {
     var onLoginLimit: ((UUID) -> Void)?
 
     private var live: [TunnelSession] = []
+    /// The VPN servers' addresses (Anti Ban never blocks them).
+    var vpnServerIPs: [String] { live.flatMap(\.serverIPs) }
     private var lastCodeUsed: [UUID: String] = [:]
     private var watchdogTimer: Timer?
     private var wakeTimer: Timer?
@@ -240,11 +278,7 @@ final class VPNManager: ObservableObject {
     private var afterSetupKnown: [() -> Void] = []
     private var pendingAfterExternal: [(connection: Connection, byUser: Bool)] = []   // connect these once the external session has stopped
     private var pendingRemovals = Set<String>()           // resolver files a background removal is still deleting
-    /// Every split-DNS and full-tunnel-DNS helper call (add/remove/dns-set/dns-clear) runs on this one
-    /// serial queue, in the order it was dispatched: on the global concurrent queue a quick connect
-    /// then disconnect could run the clear before the set finished, leaving a resolver pointed at a
-    /// tunnel that is already gone.
-    private let dnsQueue = DispatchQueue(label: "fivet.dns", qos: .utility)
+    private let dnsQueue = TunnelDNS.shared.queue
 
     private init() {
         let nc = NSWorkspace.shared.notificationCenter
@@ -256,6 +290,7 @@ final class VPNManager: ObservableObject {
         nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.asleep else { return }
             Log.shared.write("the screens woke; ending the sleep")
+            Diag.event("screens.wake")
             self.didWake()
         }
         pathMonitor.pathUpdateHandler = { [weak self] path in self?.pathChanged(path) }
@@ -293,7 +328,11 @@ final class VPNManager: ObservableObject {
         let others = Self.otherFiveTs()
         cleanupLeftoverOpenVPN(others: others)
         let r = Setup.run("/usr/bin/pgrep", ["-x", "openfortivpn"])
-        if r.status == 0 {
+        if r.status == 0 && !others.isEmpty {
+            // Another FiveT runs it. Adopted, a disconnect here stops it with `stopall`, which ends every
+            // openfortivpn and FiveT Xray on the Mac: the QA lab's test copy cut the user's tunnels that way (2026-12-18).
+            Log.shared.write("an openfortivpn is running, started by the other FiveT: left to it")
+        } else if r.status == 0 {
             var c = Connection()
             c.name = "openfortivpn (started outside FiveT)"
             let s = add(TunnelSession(connection: c, external: true,
@@ -307,11 +346,20 @@ final class VPNManager: ObservableObject {
         }
     }
 
-    func toggle(_ c: Connection, byUser: Bool = false) {
+    /// `hurry` (a click in the menu): a VPN that is reconnecting by itself retries at once instead of stopping; a second
+    /// click stops it. Stopping it left the Mac without a VPN for 10 min when the person meant "fix it" (2026-12-20 03:09).
+    func toggle(_ c: Connection, byUser: Bool = false, hurry: Bool = false, from: String = #fileID, line: Int = #line) {
+        if hurry, let s = session(for: c.id), s.status.phase == .connecting, !s.byUser, s.reconnectAttempt > 0, !s.hurried {
+            s.hurried = true
+            Diag.event("reconnect.hurry", ["name": c.name, "attempt": s.reconnectAttempt, "waiting": s.reconnectTimer != nil, "from": "\(from):\(line)"])
+            Log.shared.write("[\(c.name)] clicked while reconnecting: \(s.reconnectTimer != nil ? "retrying now" : "the retry is already running") (click again to stop it)")
+            s.reconnectTimer?.fire()   // its block checks the session and launches; a fired one-shot timer is done
+            return
+        }
         if let st = status(for: c.id), st.phase == .connected || st.phase == .connecting {
-            disconnect(id: c.id)
+            disconnect(id: c.id, byUser: byUser, from: from, line: line)   // the caller's place: the beta review tells a menu click from a link
         } else {
-            connect(c, byUser: byUser)
+            connect(c, byUser: byUser, from: from, line: line)
         }
     }
 
@@ -324,7 +372,8 @@ final class VPNManager: ObservableObject {
     /// time; Forti connections are left alone). Does nothing while `c` is already connecting or connected. `byUser`: a person clicked Connect (see TunnelSession.byUser).
     /// `loginOverrideAt`: that person chose Try Anyway after this many failed logins (LoginGuard);
     /// it allows one login, and only while the count is still that.
-    func connect(_ c: Connection, byUser: Bool = false, loginOverrideAt: Int? = nil) {
+    func connect(_ c: Connection, byUser: Bool = false, loginOverrideAt: Int? = nil, from: String = #fileID, line: Int = #line) {
+        Diag.event("connect", ["name": c.name, "byUser": byUser, "from": "\(from):\(line)", "blocked": killSwitchActive])
         if c.isOtherVPN { Task { @MainActor in WindscribeMax.all.forEach { $0.yieldToFiveT() } } }   // one VPN at a time, the built-in ones too
         if let s = session(for: c.id) {
             switch s.status.phase {
@@ -372,14 +421,23 @@ final class VPNManager: ObservableObject {
     @discardableResult
     func stopOtherVPNs(withForti: Bool = false, keepBlock: Bool = false) -> [String] {
         let vpns = live.filter { !$0.external && (withForti || $0.connection.isOtherVPN) }
-        for s in vpns { disconnect(id: s.connection.id, keepBlock: keepBlock) }
+        for s in vpns { disconnect(id: s.connection.id, keepBlock: keepBlock, forSwitch: true) }
         return vpns.map(\.name)
     }
 
     /// Stops one tunnel, as its user asked: the kill switch lets go too. `keepBlock`: nobody asked (Smart Connect
     /// moves on from a VPN that failed), so a block stays, and a tunnel that is up is blocked before it stops,
-    /// as in a switch from one VPN to another.
-    func disconnect(id: UUID, keepBlock: Bool = false) {
+    /// as in a switch from one VPN to another. `forSwitch`: FiveT makes room for another VPN, nobody asked for no VPN.
+    func disconnect(id: UUID, keepBlock: Bool = false, byUser: Bool = false, forSwitch: Bool = false, from: String = #fileID, line: Int = #line) {
+        if let s = session(for: id) { Diag.event("disconnect", ["name": s.name, "keepBlock": keepBlock, "byUser": byUser, "from": "\(from):\(line)"]) }
+        if !keepBlock {
+            let isVPN = session(for: id)?.connection.isOtherVPN == true
+            MainActor.assumeIsolated {
+                if !SmartConnect.shared.running { SmartConnect.shared.cancelRetry() }
+                else if isVPN, !forSwitch { SmartConnect.shared.stopForUser() }
+            }
+            if session(for: id)?.connection.isOtherVPN == true { clearDiagClocks("disconnect") }
+        }
         guard let s = session(for: id) else { return }
         if keepBlock {
             if ConnectionStore.shared.killSwitch, s.blockOnExit != nil { blockInternet(for: s) }
@@ -388,7 +446,10 @@ final class VPNManager: ObservableObject {
     }
 
     /// Stops every tunnel, including one started outside FiveT.
-    func disconnect() {
+    func disconnect(from: String = #fileID, line: Int = #line) {
+        Diag.event("disconnect.all", ["from": "\(from):\(line)", "sessions": live.map(\.name)])
+        MainActor.assumeIsolated { SmartConnect.shared.stopForUser() }   // a run or a retry must not connect again after this
+        clearDiagClocks("disconnect all")
         pendingAfterExternal = []
         releaseKillSwitch()
         guard !live.isEmpty else {
@@ -538,6 +599,7 @@ final class VPNManager: ObservableObject {
         s.status.phase = .disconnecting
         s.status.detail = nil
         Log.shared.write("[\(s.name)] disconnecting")
+        countData()   // its network card goes with it
         signal(s, p, "TERM")
         let t = Timer(timeInterval: 8, repeats: false) { [weak self, weak s] _ in
             if let s { self?.forceStop(s) }
@@ -573,6 +635,12 @@ final class VPNManager: ObservableObject {
     }
 
     private func fail(_ s: TunnelSession, _ message: String, needsSetup: Bool = false) {
+        Diag.event("fail", ["name": s.name, "attempt": s.reconnectAttempt, "failedOver": s.failedOver, "blocked": killSwitchActive, "message": message])
+        // Nothing tries again after this one (no Smart Connect run or retry): the outage ends here, as a dead end.
+        if s.connection.isOtherVPN, MainActor.assumeIsolated({ !SmartConnect.shared.running && !SmartConnect.shared.retryPending }) {
+            if outage != nil { Diag.event("gave.up", ["name": s.name, "message": message]) }
+            clearDiagClocks("gave up")
+        }
         let message = killSwitchActive
             ? message + " The kill switch keeps the Mac's internet blocked: connect again, or choose Unblock Internet in FiveT's menu." : message
         Log.shared.write("[\(s.name)] FAILED: \(message)", level: .error)
@@ -609,6 +677,7 @@ final class VPNManager: ObservableObject {
         s.waitTimer?.invalidate(); s.waitTimer = nil
         s.reconnectTimer?.invalidate(); s.reconnectTimer = nil
         s.lastErrorLine = nil
+        s.nameNotFound = false
         s.currentCode = nil
         s.stopRequested = false
         s.waitingForNetwork = false
@@ -628,6 +697,7 @@ final class VPNManager: ObservableObject {
             let dns = (Self.systemDNSServers() + Self.networkDNSServers()).filter { Self.isIPAddress($0) && !$0.hasPrefix("198.18.") && !tunnelDNS.contains($0) }
             if !dns.isEmpty { s.localDNS = dns }
         }
+        if !c.isOtherVPN { learnFortiGateway(c, in: s) }
         s.pendingNetwork = NetworkInfo()
         let detail = s.reconnectAttempt > 0 ? "Reconnecting (try \(s.reconnectAttempt))…" : "Starting…"
         s.status = VPNStatus(phase: .connecting, connectionID: c.id, connectionName: c.name, detail: detail)
@@ -660,8 +730,7 @@ final class VPNManager: ObservableObject {
         }
         // Still blocked from the VPN before: a VPN keeps it so (with this network's DNS servers let
         // through). A Forti connection leaves the block alone: it belongs to the VPN, and only that
-        // VPN coming back, or the user, lifts it. shortcut: the block also stops this Forti gateway
-        // from being reached until then; let its address through if that ever matters.
+        // VPN coming back, or the user, lifts it. The block lets this Forti gateway through (killSwitchAddresses).
         if killSwitchActive && guarded { blockInternet(for: s) }
 
         switch Setup.helperState() {
@@ -694,7 +763,7 @@ final class VPNManager: ObservableObject {
         // line it cannot read in its log, password and all.
         let fields = [("gateway", c.host), ("realm", c.realm), ("username", c.username), ("password", c.password), ("TOTP secret", c.totpSecret)]
         if let bad = fields.first(where: { $0.1.contains(where: \.isNewline) }) {
-            fail(s, "The \(bad.0) of \(c.name) contains a line break. Retype it in Settings → \(c.isOpenVPN ? "VPN" : "Forti").")
+            fail(s, "The \(bad.0) of \(c.name) contains a line break. Retype it in Settings → Connections.")
             return
         }
         if c.isV2Ray {
@@ -761,6 +830,7 @@ final class VPNManager: ObservableObject {
             guard let self, let s else { return }
             s.serverIPs = hosts.filter(Self.isIPAddress) + found.values.flatMap { $0 }
             s.resolved = found
+            if ConnectionStore.shared.antiBan { AntiBan.apply() }
             if self.killSwitchActive { self.blockInternet(for: s) }
             self.start(c, in: s)
         }
@@ -883,7 +953,7 @@ final class VPNManager: ObservableObject {
     }
 
     /// openfortivpn's config: one "key = value" line each, the password (and code) included.
-    private static func openfortivpnConfig(_ c: Connection, password: String, otp: String?) -> String {
+    static func openfortivpnConfig(_ c: Connection, password: String, otp: String?) -> String {
         var lines = [
             "host = \(c.host.trimmed)",
             "port = \(c.port)",
@@ -896,11 +966,11 @@ final class VPNManager: ObservableObject {
         ]
         if !c.realm.trimmed.isEmpty { lines.append("realm = \(c.realm.trimmed)") }
         if let otp { lines.append("otp = \(otp)") }
-        // Company networks only: a full tunnel then comes as two half-internet routes on the ppp interface,
+        // Forti carries only the company's networks, always (no switch since 2026-12-24): a full tunnel then comes as two half-internet routes on the ppp interface,
         // which FiveT swaps for the company's networks once it is up (narrowToCompany). The Mac's own
         // default route is never replaced, so nothing has to be put back if that swap does not happen.
         // Its DNS goes through FiveT's smart DNS once the tunnel is up (applySmartDNS).
-        if c.companyOnly { lines.append("half-internet-routes = 1") }
+        lines.append("half-internet-routes = 1")
         if c.hasPinForGateway { lines.append("trusted-cert = \(c.trustedCert)") }
         let extra = c.extraConfigForOpenfortivpn
         if !extra.isEmpty { lines.append(extra) }   // later lines override earlier ones
@@ -969,6 +1039,9 @@ final class VPNManager: ObservableObject {
         let c = s.connection
         if c.isOpenVPN { handleOpenVPN(line, in: s); return }
         if c.isV2Ray { handleV2Ray(line, in: s); return }
+        // First, before masking and classifying: with Detailed log on, openfortivpn prints one of these per packet
+        // (~70 a second), and handling each one was most of FiveT's CPU (2026-12-22 profile).
+        if Self.isPacketTrace(line) && !ConnectionStore.shared.verbosePackets { return }
 
         // openfortivpn has refused the certificate: what follows describes the certificate, in text
         // its maker chose (see CertReport). Only the first digest line counts; nothing is read as
@@ -985,7 +1058,6 @@ final class VPNManager: ObservableObject {
         }
 
         let (level, text) = Self.classify(Self.masked(line))
-        if Self.isPacketTrace(text) && !ConnectionStore.shared.verbosePackets { return }
         Log.shared.write("[\(c.name)] \(text)", level: level)
 
         if line.hasPrefix("ERROR:") && line.contains("not in the local whitelist") {
@@ -1077,9 +1149,30 @@ final class VPNManager: ObservableObject {
     /// The tunnel is up: connected, with what was learned while connecting.
     private func tunnelUp(_ s: TunnelSession) {
         let c = s.connection
+        s.probeMs = []
+        s.hurried = false
+        if let since = s.slowSince { s.slowSince = nil; Diag.event("slow.shadow", ["name": c.name, "state": "end", "seconds": Date().timeIntervalSince(since), "why": "reconnected"]) }
+        Diag.event("up", ["name": c.name, "attempt": s.reconnectAttempt, "failedOver": s.failedOver, "blocked": killSwitchActive])
+        outageEnds(s.reconnectAttempt > 0 || s.failedOver ? "reconnected" : "connected", s)
+        wakeRecovered("tunnel up after the wake", s)
         if s.reconnectAttempt > 0 { Log.shared.write("[\(c.name)] reconnected after \(s.reconnectAttempt) attempt(s)") }
+        if c.isOtherVPN {
+            if s.failedOver, let left = chain.origin, left != c.id { MainActor.assumeIsolated { SmartConnect.shared.repairSoon([left]) } }
+            MainActor.assumeIsolated {
+                SmartLearner.shared.ownStart(c.id, worked: true)
+                if s.failedOver { for id in chain.deadStarts(at: ProcessInfo.processInfo.systemUptime, except: c.id) { SmartLearner.shared.ownStart(id, worked: false) } }
+            }
+            chain = FailoverChain()
+            // Counted only when the next VPN came up soon: otherwise it was the network, not that server.
+            if let r = retryFailed, s.failedOver, r.vpn != c.id, ProcessInfo.processInfo.systemUptime - r.up < 60 {
+                MainActor.assumeIsolated { SmartLearner.shared.ownRetry(r.vpn, worked: false) }
+            }
+            retryFailed = nil
+            if s.diedSilently, s.reconnectAttempt <= 1 { MainActor.assumeIsolated { SmartLearner.shared.ownRetry(c.id, worked: true) } }
+        }
         s.reconnectAttempt = 0
         s.failedOver = false
+        s.diedSilently = false
         s.probeFailures = 0
         s.watchdogSkipLogged = false
         s.watchdogAnnounced = false
@@ -1087,10 +1180,14 @@ final class VPNManager: ObservableObject {
                              network: s.pendingNetwork)
         s.byUser = false
         s.autoRenewed = false
-        if c.isOtherVPN && s.appProxyPort == nil { releaseKillSwitch() }   // the tunnel's routes carry everything again (a Forti tunnel's do not)
+        if c.isOtherVPN && s.appProxyPort == nil {
+            releaseKillSwitch()   // the tunnel's routes carry everything again (a Forti tunnel's do not)
+            Self.flushDNSCache(c.name)
+        }
+        if c.isV2Ray { Self.remember(s.lookedUp); s.memoryTried = [] }
         arm(s)
         ConnectionStore.shared.mutate(id: c.id) {
-            $0.lastConnectedAt = Date(); $0.lastError = nil
+            $0.lastConnectedAt = Date(); $0.lastError = nil; $0.loginFailedAt = nil
             // Logged in with the trusted certificate: a question about another one is moot.
             $0.clearPendingReview()
         }
@@ -1109,12 +1206,25 @@ final class VPNManager: ObservableObject {
         // exist: once they do, Xray can only ask through the server, and cannot reach the server without
         // the answer (an Outline key that names its server never connected).
         let names = V2RayConfig.serverNames(of: c.v2rayOutbound)
-        resolve(names, for: s) { [weak self, weak s] found in
+        let mayGoOn = { [weak s] in
+            s.map { s in Self.stopsWaiting(names: names, tried: s.memoryTried, automatic: s.reconnectAttempt > 0 || s.failedOver) { Self.rememberedAddresses($0) != nil } } ?? false
+        }
+        resolve(names, for: s, mayGoOn: mayGoOn) { [weak self, weak s] looked in
             guard let self, let s else { return }
+            // A remembered address that did not bring the tunnel up gives way to the DNS's own answer (a server
+            // with a LAN address in the office and a public one outside), unless the DNS has none at all.
+            let (found, used) = Self.withRemembered(looked, names: names, keepAnswer: s.memoryTried)
+            s.memoryTried.formUnion(used)
+            for name in used {
+                Log.shared.write("[\(c.name)] \(name): the Mac's DNS gave \(looked[name]?.isEmpty ?? true ? "no address" : "only a private address"); using the address it had last time (\((found[name] ?? []).joined(separator: ", ")))")
+            }
+            if !used.isEmpty { Diag.event("lookup.remembered", ["name": c.name, "hosts": used]) }
             if let missing = names.first(where: { found[$0]?.isEmpty ?? true }) {
+                s.nameNotFound = true
                 // The network went away meanwhile: wait for it, as a reconnect does, instead of failing.
                 if !self.networkUp { self.waitForNetwork(s); return }
-                if s.reconnectAttempt > 0 {
+                // A failover target counts too: failing it here ended the chain with no VPN at all (2026-12-17).
+                if s.reconnectAttempt > 0 || s.failedOver {
                     // An automatic reconnect (the Wi-Fi changed, the Mac woke): the new network's DNS may
                     // not answer yet. Keep trying like for a run that failed to start; giving up here
                     // would leave the connection down for good although Reconnect is on.
@@ -1122,6 +1232,7 @@ final class VPNManager: ObservableObject {
                     self.scheduleReconnect(s, attempt: s.reconnectAttempt + 1, why: "Could not look up the server")
                     return
                 }
+                if self.failOverWhileBlocked(s, "could not look up \(missing)") { return }
                 self.fail(s, "FiveT could not find \(missing), the address of \(c.name)'s server, with this Mac's DNS. Check the internet connection (another VPN or a filter can block the lookup), then try again.")
                 return
             }
@@ -1132,26 +1243,64 @@ final class VPNManager: ObservableObject {
                 }
             }
             s.serverIPs = V2RayConfig.serverAddresses(of: c.v2rayOutbound).filter(Self.isIPAddress) + found.values.flatMap { $0 }
+            s.lookedUp = found
+            if ConnectionStore.shared.antiBan { AntiBan.apply() }
             self.startV2Ray(c, in: s, serverIPs: found)
         }
     }
 
     /// Looks `names` up with the Mac's own DNS, off the main thread, then goes on with `then` on it
-    /// (at once when there is none to look up), unless the session was stopped meanwhile.
-    private func resolve(_ names: [String], for s: TunnelSession, then: @escaping ([String: [String]]) -> Void) {
+    /// (at once when there is none to look up), unless the session was stopped meanwhile. After `lookupPatience` it asks
+    /// `mayGoOn`: true goes on without an answer, and a later one is ignored.
+    private func resolve(_ names: [String], for s: TunnelSession, mayGoOn: @escaping () -> Bool = { false }, then: @escaping ([String: [String]]) -> Void) {
+        let blocked = killSwitchActive
+        let netbird = DispatchGroup()
+        netbird.enter()
+        DispatchQueue.global(qos: .userInitiated).async { Self.refreshNetBirdServers(askNetwork: blocked); netbird.leave() }
+        // A server given by address: no wait, the addresses NetBird's servers had last time do.
         guard !names.isEmpty else { then([:]); return }
         s.resolving = true
+        s.lookup += 1
+        let id = s.lookup
         s.status.detail = "Looking up the server…"
-        let blocked = killSwitchActive
-        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak s] in
-            let found = Self.lookUp(names, askNetwork: blocked)
-            DispatchQueue.main.async {
-                guard let self, let s else { return }
-                s.resolving = false
-                guard self.live.contains(where: { $0 === s }), s.status.phase == .connecting, !s.stopRequested else { return }
-                then(found)
-            }
+        let who = s.name
+        let goOn: ([String: [String]]) -> Void = { [weak self, weak s] found in
+            guard let self, let s, s.lookup == id else { return }
+            s.lookup += 1   // answered or given up: whatever comes later is too late
+            s.resolving = false
+            guard self.live.contains(where: { $0 === s }), s.status.phase == .connecting, !s.stopRequested else { return }
+            then(found)
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.lookupPatience) { [weak s] in
+            guard s?.lookup == id, mayGoOn() else { return }
+            Log.shared.write("[\(who)] the Mac's DNS has not answered in \(Int(Self.lookupPatience)) s; not waiting for it")
+            Diag.event("lookup.cut", ["name": who, "after": Self.lookupPatience])
+            goOn([:])
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let started = Date()
+            let found = Self.lookUp(names, askNetwork: blocked)
+            _ = netbird.wait(timeout: .now() + 2)
+            if Diag.enabled {
+                Diag.event("lookup", ["name": who, "ms": Date().timeIntervalSince(started) * 1000, "blocked": blocked,
+                                      "found": names.map { n in "\(n)=\((found[n] ?? []).joined(separator: ","))" },
+                                      "allPrivate": names.contains { n in !(found[n] ?? []).isEmpty && (found[n] ?? []).allSatisfy(Self.isPrivateOrLocal) }])
+                if !blocked, let missing = names.first(where: { found[$0]?.isEmpty ?? true }) {
+                    DispatchQueue.global(qos: .utility).async { Self.lookupTriage(missing, for: who) }
+                }
+            }
+            DispatchQueue.main.async { goOn(found) }
+        }
+    }
+
+    /// Four of five lookups answer in 1.7 s, the slowest took 12 s (2026-12-24 to 27); the Mac has no internet meanwhile.
+    private static let lookupPatience: TimeInterval = 2
+
+    /// Pure, for the self-check: an automatic connect goes on with the addresses its server names had last time instead of
+    /// waiting for a slow DNS. Not when one of them is unknown or did not work a moment ago (then only the DNS can help),
+    /// and never for a person's own click.
+    nonisolated static func stopsWaiting(names: [String], tried: Set<String>, automatic: Bool, remembered: (String) -> Bool) -> Bool {
+        automatic && !names.isEmpty && names.allSatisfy { remembered($0) && !tried.contains($0) }
     }
 
     /// The second half of launchV2Ray: the server's addresses are known, so Xray can start.
@@ -1167,22 +1316,33 @@ final class VPNManager: ObservableObject {
             fail(s, "macOS has no free tunnel interface for \(c.name). Restart the Mac, then try again.")
             return
         }
-        // .ir names are asked of the DNS server the Mac uses now, as they would be without the VPN.
-        let localDNS = Self.systemDNSServers().filter { Self.isIPv4($0) && !$0.hasPrefix("198.18.") }
+        // .ir names are asked of the Wi-Fi or Ethernet network's DNS, as they would be without the VPN. Not the Mac's
+        // main resolver first: with NetBird up that is NetBird's (100.92.255.254), which does not know them (numberland.ir, 2026-12-18).
+        let localDNS = (Self.networkDNSServers() + Self.systemDNSServers()).filter { Self.isIPv4($0) && !$0.hasPrefix("198.18.") }
         // Forti gateways given by address stay off the V2Ray server (openfortivpn routes its own,
         // but one that starts first, or a host route that is gone, would otherwise go through it).
         let direct = ConnectionStore.shared.connections.filter { $0.kind == .fortinet }
             .map { $0.endpoint.host }.filter(Self.isIPv4).map { $0 + "/32" }
+        Self.watchNetBird()
+        let wantsAdBlock = ConnectionStore.shared.adBlock, adBlock = wantsAdBlock && Setup.hasAdList(asUser: appsOnly)
+        if wantsAdBlock && !adBlock {
+            Log.shared.write("[\(s.name)] the ad blocker's list is not installed yet; connecting without Block Ads and Trackers", level: .error)
+        }
+        let repaired = MainActor.assumeIsolated { ServerRepair.fingerprint(for: c) }
         let config: String
         do {
             config = try V2RayConfig.forLaunch(c, tun: tun, localDNS: localDNS, direct: Array(Set(direct)).sorted(),
                                                serverIPs: serverIPs,
                                                // Xray's "info" level logs every single connection (hundreds of lines a second): only with packet traces on.
-                                               verbose: ConnectionStore.shared.verboseLogging && ConnectionStore.shared.verbosePackets)
+                                               verbose: ConnectionStore.shared.verboseLogging && ConnectionStore.shared.verbosePackets,
+                                               adBlock: adBlock, fingerprint: repaired)
         } catch {
             fail(s, "\(c.name) cannot be used: \(error.localizedDescription). Import it again in Settings → Connections.")
             return
         }
+        Diag.event("v2ray.launch", ["name": c.name, "type": V2RayConfig.summary(c.v2rayOutbound), "serverless": ConnectionStore.shared.serverlessSites,
+                                    "adblock": adBlock, "adblockWanted": wantsAdBlock, "repaired": repaired ?? "",
+                                    "pingBlock": !appsOnly && ExpressVPNCLI.appPath != nil])
         s.sentCredentials = false
         s.appProxyPort = appsOnly ? V2RayConfig.appProxyPort : nil
         if appsOnly {
@@ -1197,6 +1357,14 @@ final class VPNManager: ObservableObject {
             return
         }
         guard let tun else { return }
+        // The Wi-Fi or Ethernet address Xray reaches the server over, read before the tunnel takes the routes: when it
+        // disappears (another Wi-Fi network) checkTunnelsMoved reconnects at once. Before, V2Ray sessions had none,
+        // and the network monitor sees no change under the tunnel (its router is the tunnel's 198.18.0.1).
+        if let ip = serverIPs.values.flatMap({ $0 }).first(where: Self.isIPv4), let outer = Self.outerAddress(toward: ip, port: 443),
+           !outer.interface.hasPrefix("utun") {
+            s.pendingNetwork.outerInterface = outer.interface
+            s.pendingNetwork.outerIP = outer.ip
+        }
         // Still blocked by the kill switch: this server and this tunnel are what may pass now.
         if killSwitchActive { blockInternet(for: s, tun: tun) }
         s.pendingNetwork.interface = tun
@@ -1217,7 +1385,22 @@ final class VPNManager: ObservableObject {
             text = String(line[r.upperBound...])
         }
         let error = text.hasPrefix("[Error]") || text.hasPrefix("Failed to start") || text.hasPrefix("ERROR:") || text.hasPrefix("sudo:")
-        Log.shared.write("[\(c.name)] \(text)", level: error ? .error : text.hasPrefix("[Warning]") ? .info : .debug)
+        // The same [Error] line again within a minute is counted, not written: "app/dns: failed to read response length"
+        // came 2,000-3,400 times an hour (17k a night) and pushed a day of history out of the log (2026-12-19).
+        if text.hasPrefix("[Error]") {
+            let now = Date()
+            if let q = s.quietErrors[text], now.timeIntervalSince(q.since) < 60 {
+                s.quietErrors[text] = (q.since, q.skipped + 1)
+            } else {
+                let skipped = s.quietErrors[text]?.skipped ?? 0
+                s.quietErrors[text] = (now, 0)
+                if s.quietErrors.count > 50 { s.quietErrors = s.quietErrors.filter { now.timeIntervalSince($0.value.since) < 60 } }
+                Log.shared.write("[\(c.name)] \(text)" + (skipped > 0 ? " (and \(skipped) more times in the minute before)" : ""), level: .error)
+            }
+        } else if !(text.hasPrefix("[Info]") && !ConnectionStore.shared.verbosePackets) {
+            // An Xray started with packet traces on stays at "info" (a line per connection) after they switch off: not kept.
+            Log.shared.write("[\(c.name)] \(text)", level: error ? .error : text.hasPrefix("[Warning]") ? .info : .debug)
+        }
         if text.contains("core: Xray") && text.contains(" started") {
             guard s.status.phase == .connecting else { return }
             s.status.detail = "Checking the server…"
@@ -1239,26 +1422,39 @@ final class VPNManager: ObservableObject {
         let pid = run?.processIdentifier
         // A moment for the routes and the DNS setting to take effect.
         // A later try waits 2 s: a check that fails at once (no route yet) would use up all three in a second.
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + (attempt == 1 ? 0.7 : 2)) { [weak self, weak s] in
-            let ok = Self.v2rayCarriesTraffic(timeout: 6, socksPort: s?.appProxyPort, ownerPID: pid)
+        // An automatic reconnect checks quicker (a server that fails it is left for the next VPN); a first connect waits more.
+        let again = s.reconnectAttempt > 0 || s.failedOver
+        let tries = Self.trafficTries(quick: s.diedSilently || (s.failedOver && chain.retries(s.connection.id) == 0), again: again)
+        let dnsTag = s.dnsTag
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + (attempt == 1 ? 0.7 : again ? 1 : 2)) { [weak self, weak s] in
+            let port = s?.appProxyPort
+            let ok = TunnelDNS.shared.prove(dnsTag, last: attempt >= tries) {
+                Self.v2rayCarriesTraffic(timeout: again ? 5 : 6, socksPort: port, ownerPID: pid)
+            }
             DispatchQueue.main.async {
                 guard let self, let s, s.process != nil, s.process === run, s.status.phase == .connecting, !s.stopRequested else { return }
                 if ok {
                     Log.shared.write("[\(s.name)] the server carries traffic")
                     self.tunnelUp(s)
-                } else if attempt < 3 {
-                    Log.shared.write("[\(s.name)] no answer through the server yet (try \(attempt)/3)", level: .debug)
+                } else if attempt < tries {
+                    Log.shared.write("[\(s.name)] no answer through the server yet (try \(attempt))", level: .debug)
                     s.status.detail = "Checking the server (try \(attempt + 1))…"
                     self.publish()
                     self.checkV2Ray(s, attempt: attempt + 1)
                 } else {
                     Log.shared.write("[\(s.name)] no web request got through the server", level: .error)
+                    self.noTrafficSnapshot(s)
                     s.lastErrorLine = Self.v2rayNoTraffic
                     self.endRun(s)
                 }
             }
         }
     }
+
+    /// How often a VPN is asked for traffic (each try asks 3 sites at once): 3 at a connect by hand, 2 at a reconnect. One
+    /// for a server that went silent (it already missed two probes) and for the first go of one a failover started: the
+    /// next VPN is the quicker way back (felt outage <= 30 s). In 54 failovers every VPN that worked was up in 5 s.
+    nonisolated static func trafficTries(quick: Bool, again: Bool) -> Int { quick ? 1 : again ? 2 : 3 }
 
     /// Ends the running program as a failed attempt, not a disconnect: processEnded then says why,
     /// or tries again when this was a reconnect.
@@ -1271,33 +1467,106 @@ final class VPNManager: ObservableObject {
         }
     }
 
-    /// A small web request through whatever carries the Mac's traffic: any HTTP answer counts.
-    /// Plain HTTP to two well-known "generate_204" addresses, so no certificate gets in the way.
+    /// Plain HTTP pages that exist to be asked "is there internet?", of three companies: no certificate gets in the way.
+    /// Each host needs its exception in Info.plist: without one macOS refuses the request, and the site counts as silent.
+    static let trafficSites = ["http://cp.cloudflare.com/generate_204", "http://www.gstatic.com/generate_204", "http://captive.apple.com/hotspot-detect.html"]
+    /// Asked only when most of those did not go through the VPN.
+    static let spareSites = ["http://www.msftconnecttest.com/connecttest.txt", "http://www.google.com/generate_204"]
+
+    /// Does the V2Ray tunnel (or, apps-only, its local proxy) carry web traffic? Any HTTP answer that came through it counts.
+    /// NetBird can route single public addresses to itself: captive.apple.com answered through it for 6 min while Outline
+    /// carried nothing, and the VPN counted as fine (2026-12-23 19:54).
     static func v2rayCarriesTraffic(timeout: TimeInterval, socksPort: Int? = nil, ownerPID: Int32? = nil) -> Bool {
         // Apps-only: the proxy must be FiveT's own Xray. Another program on that port would answer the
         // check just as well and then see everything the apps send.
         if let port = socksPort, listenerPID(port: port) != ownerPID { return false }
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = timeout
-        cfg.timeoutIntervalForResource = timeout
-        // Apps-only: through FiveT's local SOCKS proxy, since nothing else goes through the server.
-        cfg.connectionProxyDictionary = socksPort.map { ["SOCKSEnable": 1, "SOCKSProxy": "127.0.0.1", "SOCKSPort": $0] } ?? [:]
-        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        let session = URLSession(configuration: cfg)
-        defer { session.invalidateAndCancel() }
-        for address in ["http://cp.cloudflare.com/generate_204", "http://www.gstatic.com/generate_204", "http://captive.apple.com/hotspot-detect.html"] {
-            guard let url = URL(string: address) else { continue }
-            var req = URLRequest(url: url)
-            req.httpMethod = "HEAD"
-            let done = DispatchSemaphore(value: 0)
-            var answered = false
-            session.dataTask(with: req) { _, response, _ in
-                answered = response is HTTPURLResponse
-                done.signal()
-            }.resume()
-            if done.wait(timeout: .now() + timeout + 1) == .success, answered { return true }
+        return carriesTraffic(trafficSites, spare: spareSites, timeout: timeout, socksPort: socksPort,
+                              tunnelIP: socksPort == nil ? V2RayConfig.tunAddress : nil)
+    }
+
+    /// `forget` empties the Mac's DNS memory when the check failed on names the Mac did not find. With Bypass Iranian
+    /// Websites on, Xray answers "no address" while the VPN's own DNS is dead, and macOS keeps that for about a minute:
+    /// the next try, and every other VPN after it, failed within 1 ms without being asked (report 32, 2026-12-26).
+    static func carriesTraffic(_ sites: [String], spare: [String], timeout: TimeInterval, socksPort: Int? = nil, tunnelIP: String?,
+                               forget: (Int) -> Void = { emptyDNSCache(["noNames": $0]) }) -> Bool {
+        var (answers, noNames) = SiteAnswers.ask(sites, timeout: timeout, socksPort: socksPort, tunnelIP: tunnelIP)
+        var verdict = judgeTraffic(answers, tunnelIP: tunnelIP)
+        if verdict == nil {
+            let more = SiteAnswers.ask(spare, timeout: timeout, socksPort: socksPort, tunnelIP: tunnelIP)
+            answers += more.answers; noNames += more.noNames
+            verdict = judgeTraffic(answers, tunnelIP: tunnelIP)
         }
-        return false
+        if verdict == false, noNames > 0 { forget(noNames) }
+        if verdict != true {
+            let around = answers.compactMap { $0 }
+            if !around.isEmpty { noteAround(dead: verdict == false, from: around, asked: answers.count) }
+        }
+        return verdict ?? true   // cannot tell: never a reason to take a VPN down
+    }
+
+    private static let aroundLock = NSLock()
+    private static var aroundTold: [Bool: Date] = [:]
+    /// Once a minute for a dead VPN, once an hour for "cannot tell", which can come with every check.
+    private static func noteAround(dead: Bool, from: [String], asked: Int) {
+        aroundLock.lock()
+        let tell = Date().timeIntervalSince(aroundTold[dead] ?? .distantPast) > (dead ? 60 : 3600)
+        if tell { aroundTold[dead] = Date() }
+        aroundLock.unlock()
+        if tell { Diag.event("probe.around", ["verdict": dead ? "dead" : "unknown", "from": from, "asked": asked]) }
+    }
+
+    /// `answers`: per site the Mac's own address its answer came to ("" when macOS did not say), nil without an answer.
+    /// true: one came through the tunnel. false: none did and two sites or more were silent (one alone may be down or
+    /// blocked). nil: too few of them can say. Pure, for the self-check.
+    /// shortcut: an IPv6 answer never counts as the tunnel's, which matters only for a server with IPv6 addresses alone.
+    nonisolated static func judgeTraffic(_ answers: [String?], tunnelIP: String?) -> Bool? {
+        if answers.contains(where: { $0 != nil && (tunnelIP == nil || $0 == "" || $0 == tunnelIP) }) { return true }
+        return answers.filter { $0 == nil }.count >= 2 ? false : nil
+    }
+
+    /// One round of small web requests, all at once; it ends with the first answer that came through the tunnel.
+    private final class SiteAnswers: NSObject, URLSessionTaskDelegate {
+        private let tunnelIP: String?
+        private let lock = NSLock(), done = DispatchSemaphore(value: 0)
+        private var from: [Int: String] = [:], answers: [String?] = [], noNames = 0, left: Int
+
+        private init(count: Int, tunnelIP: String?) { left = count; self.tunnelIP = tunnelIP }
+
+        /// `noNames`: how many sites had a name the Mac did not find.
+        static func ask(_ sites: [String], timeout: TimeInterval, socksPort: Int?, tunnelIP: String?) -> (answers: [String?], noNames: Int) {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = timeout
+            cfg.timeoutIntervalForResource = timeout
+            // Apps-only: through FiveT's local SOCKS proxy, since nothing else goes through the server.
+            cfg.connectionProxyDictionary = socksPort.map { ["SOCKSEnable": 1, "SOCKSProxy": "127.0.0.1", "SOCKSPort": $0] } ?? [:]
+            cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            let urls = sites.compactMap(URL.init(string:))
+            let me = SiteAnswers(count: urls.count, tunnelIP: tunnelIP)
+            let session = URLSession(configuration: cfg, delegate: me, delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+            for url in urls {
+                var req = URLRequest(url: url)
+                req.httpMethod = "HEAD"
+                session.dataTask(with: req).resume()
+            }
+            _ = me.done.wait(timeout: .now() + timeout + 0.5)   // URLSession gives up at `timeout`; this is only slack
+            me.lock.lock(); defer { me.lock.unlock() }
+            return (me.answers + [String?](repeating: nil, count: me.left), me.noNames)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            lock.lock(); defer { lock.unlock() }
+            from[task.taskIdentifier] = metrics.transactionMetrics.last?.localAddress
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock(); defer { lock.unlock() }
+            let answer = task.response is HTTPURLResponse ? from[task.taskIdentifier] ?? "" : nil
+            answers.append(answer)
+            if (error as? URLError)?.code == .cannotFindHost { noNames += 1 }
+            left -= 1
+            if left == 0 || VPNManager.judgeTraffic([answer], tunnelIP: tunnelIP) == true { done.signal() }
+        }
     }
 
     /// The process that listens on 127.0.0.1:`port`, or nil.
@@ -1324,7 +1593,7 @@ final class VPNManager: ObservableObject {
     /// The DNS servers the Wi-Fi or Ethernet network itself gave (`scutil --dns`: the resolvers scoped
     /// to an "en" interface; another VPN's interface, whatever its name, is not the network). The
     /// Mac's main resolver may belong to a VPN instead.
-    static func networkDNSServers() -> [String] { networkDNS(scutil: Setup.run("/usr/sbin/scutil", ["--dns"]).output) }
+    static func networkDNSServers() -> [String] { TunnelDNS.networkDNS() ?? networkDNS(scutil: Setup.run("/usr/sbin/scutil", ["--dns"]).output) }
 
     static func networkDNS(scutil text: String) -> [String] {
         var servers: [String] = [], block: [String] = []
@@ -1454,6 +1723,7 @@ final class VPNManager: ObservableObject {
             if s.sentCredentials && !s.authenticated {
                 // From here the login counts (LoginGuard), and its one-time code is used.
                 s.loginPending = true
+                loginSentAt[c.id] = Date()
                 if let code = s.currentCode { lastCodeUsed[c.id] = code }
                 if s.loginOverrideAt != nil {
                     s.loginOverrideAt = nil   // Try Anyway was for this one login
@@ -1539,6 +1809,9 @@ final class VPNManager: ObservableObject {
         return markers.contains { line.contains($0) }
     }
 
+    /// OpenVPN could not look up its server ("RESOLVE: Cannot resolve host address: …"): nothing was sent to it.
+    nonisolated static func isNameNotFound(_ line: String?) -> Bool { line?.contains("RESOLVE: Cannot resolve host") == true }
+
     /// OpenVPN's routine detail: kept at debug level, out of the events assistants read.
     private static func isOpenVPNChatter(_ line: String) -> Bool {
         let prefixes = ["/sbin/", "net_", "OPTIONS IMPORT", "Outgoing Data Channel", "Incoming Data Channel", "TLS: ",
@@ -1588,12 +1861,16 @@ final class VPNManager: ObservableObject {
         s.pipe = nil
         let code = proc.terminationStatus
         Log.shared.write("[\(s.name)] \(s.connection.isV2Ray ? "xray" : s.connection.isOpenVPN ? "openvpn" : "openfortivpn") exited (status \(code))")
+        Diag.event("exit", ["name": s.name, "status": Int(code), "phase": "\(s.status.phase)", "stopRequested": s.stopRequested,
+                            "restartRequested": s.restartRequested, "lastError": s.lastErrorLine ?? ""])
+        if s.status.phase == .connected && !s.stopRequested && !s.restartRequested { outageBegins("program ended", s) }
         if s.loginPending {
             // It ended between sending the password and getting in: a failed login, also when it
             // was stopped meanwhile (the gateway has the password by then and judges it anyway).
             s.loginPending = false
             loginFailed(s)
         }
+        s.nameNotFound = !s.loginFailedThisRun && Self.isNameNotFound(s.lastErrorLine)
 
         let previous = s.status
         if let report = s.certReport {
@@ -1621,12 +1898,7 @@ final class VPNManager: ObservableObject {
             s.restartWhy = nil
             s.stopRequested = false
             s.status.health = nil
-            if ConnectionStore.shared.autoReconnect {
-                scheduleReconnect(s, attempt: 1, why: why)
-            } else {
-                let latest = ConnectionStore.shared.connection(id: s.connection.id) ?? s.connection
-                launch(latest, in: s)
-            }
+            scheduleReconnect(s, attempt: 1, why: why)
             return
         }
         if s.stopRequested || previous.phase == .disconnecting || previous.phase == .idle {
@@ -1637,12 +1909,8 @@ final class VPNManager: ObservableObject {
         case .connected:
             // Dropped while in use (not a manual disconnect).
             let why = friendly(s.lastErrorLine).map { " " + $0 } ?? ""
-            if ConnectionStore.shared.autoReconnect {
-                Log.shared.write("[\(s.name)] connection dropped.\(why)", level: .error)
-                scheduleReconnect(s, attempt: 1)
-            } else {
-                fail(s, "\(s.name) disconnected unexpectedly.\(why)")
-            }
+            Log.shared.write("[\(s.name)] connection dropped.\(why)", level: .error)
+            scheduleReconnect(s, attempt: 1)
         case .connecting:
             if !previous.needsSetup, LoginGuard.shared.isLimited(s.connection.loginGuardKey) {
                 // Any retry from here (the other one-time-code mode, a reconnect) would be a login
@@ -1690,6 +1958,7 @@ final class VPNManager: ObservableObject {
             } else {
                 let prefix = s.reconnectAttempt > 0 ? "Could not reconnect \(s.name): " : ""
                 s.reconnectAttempt = 0
+                if !previous.needsSetup, !isAuthFailure(s.lastErrorLine), failOverWhileBlocked(s, msg) { return }
                 fail(s, prefix + msg, needsSetup: previous.needsSetup)
             }
         case .disconnecting, .idle:
@@ -1860,10 +2129,16 @@ final class VPNManager: ObservableObject {
     private func scheduleReconnect(_ s: TunnelSession, attempt: Int, why: String = "Connection lost", delay: Double? = nil) {
         s.reconnectTimer?.invalidate()
         s.reconnectAttempt = attempt
-        s.byUser = false   // what happens from here on is automatic
+        s.byUser = false   // what happens from here on is automatic (`hurried` stays: a click after a hurried retry stops it)
         s.loginOverrideAt = nil
         let c = s.connection
-        if asleep {
+        Diag.event("reconnect", ["name": c.name, "attempt": attempt, "why": why, "asleep": asleep, "networkUp": networkUp,
+                                 "delay": delay ?? -1, "failedOver": s.failedOver, "blocked": killSwitchActive])
+        // Asleep (a dark wake) on a network that is up while the kill switch blocks: reconnect now. Held for the wake, the
+        // person opened the Mac to a blocked internet: macOS said "awake" 15 s after the screen came on (2026-12-19 10:54).
+        if asleep, networkUp, killSwitchActive, c.isOtherVPN {
+            Log.shared.write("[\(c.name)] reconnect attempt \(attempt) starts now, in the dark wake: the kill switch is blocking")
+        } else if asleep {
             // Often the drop itself is the sleep (Wi-Fi going down): didWake starts it.
             s.resumeAfterWake = true
             s.status = VPNStatus(phase: .connecting, connectionID: c.id, connectionName: c.name,
@@ -1871,21 +2146,49 @@ final class VPNManager: ObservableObject {
             Log.shared.write("[\(c.name)] reconnect attempt \(attempt) waits until the Mac wakes")
             return
         }
+        // A VPN the watchdog found dead with the network unchanged gets one retry of its own server (it usually
+        // comes back in 2-4 s when it comes back at all), then the next VPN: three retries of a dead server took
+        // ~100 s (Tools/qa-smart-connect.py Q2, 2026-12-17).
+        let due = Self.nextVPNIsDue(attempt: attempt, after: s.failedOver ? chain.retries(c.id) : s.diedSilently ? 1 : Self.failoverAfter, networkUp: networkUp,
+                                    addresses: Self.localIPv4Addresses() ?? [:], ranOver: s.pendingNetwork.outerIP)
+        if due, failOver(from: s, why: attempt == 1 ? "did not come up" : "still down after \(attempt - 1) tr\(attempt == 2 ? "y" : "ies")") {
+            if attempt == 2, s.diedSilently { retryFailed = (c.id, ProcessInfo.processInfo.systemUptime) }
+            return
+        }
         guard networkUp else { waitForNetwork(s); return }
-        if attempt > Self.failoverAfter, failOver(from: s) { return }
-        let delay = delay ?? (attempt == 1 ? 2 : min(Double(attempt - 1) * 10, 60))
+        // Found dead by the watchdog: nothing to wait for (no network settling), retry at once.
+        let alone = c.isOtherVPN && Self.failoverRing(ConnectionStore.shared.connections, off: ConnectionStore.shared.smartOff, from: c.id).count < 2
+        let delay = delay ?? Self.retryDelay(attempt: attempt, diedSilently: s.diedSilently, alone: alone, hasLogin: !c.isV2Ray)
         s.status = VPNStatus(phase: .connecting, connectionID: c.id, connectionName: c.name,
-                             detail: "\(why), retrying in \(Int(delay))s (try \(attempt))…", waitingToRetry: true)
+                             detail: "\(why), retrying in \(Int(delay))s (try \(attempt))…" + (alone && due ? " No other saved VPN is on in Smart Connect." : ""), waitingToRetry: true)
         Log.shared.write("[\(c.name)] reconnect attempt \(attempt) scheduled in \(Int(delay))s")
         let t = Timer(timeInterval: delay, repeats: false) { [weak self, weak s] _ in
             guard let self, let s, s.process == nil, !s.stopRequested, !s.checkingCert, self.live.contains(where: { $0 === s }) else { return }
             s.reconnectTimer = nil
+            Diag.event("reconnect.fire", ["name": c.name, "attempt": s.reconnectAttempt, "networkUp": self.networkUp])
             guard self.networkUp else { self.waitForNetwork(s); return }
             let latest = ConnectionStore.shared.connection(id: c.id) ?? c   // pick up edited settings
             self.launch(latest, in: s)
         }
         RunLoop.main.add(t, forMode: .common)
         s.reconnectTimer = t
+    }
+
+    /// More than `after` failed tries of this VPN. Also when macOS says "no network" while the Wi-Fi or Ethernet address is still there: it
+    /// says so for a moment each time a tunnel that carried everything ends (127 of 128 times), and waiting that out
+    /// meant 10 s and more on the dead server again (2026-12-23 20:04: 39 s). `ranOver`: the Mac's address this VPN ran
+    /// over, "" when not known (then any will do). Pure, for the self-check.
+    nonisolated static func nextVPNIsDue(attempt: Int, after: Int, networkUp: Bool, addresses: [String: String], ranOver: String) -> Bool {
+        attempt > after
+            && (networkUp || addresses.contains { $0.value.hasPrefix("en") && !$0.key.hasPrefix("169.254.") && (ranOver.isEmpty || $0.key == ranOver) })
+    }
+
+    /// Seconds before a reconnect. `alone`: no other VPN is switched on in Smart Connect, so the wait is time without internet
+    /// and nothing else (2026-12-25 02:21: 60 of 113 s): every 5 s for about two minutes. A VPN with a login keeps the long
+    /// waits, so a server never sees a row of logins. Pure, for the self-check.
+    nonisolated static func retryDelay(attempt: Int, diedSilently: Bool, alone: Bool, hasLogin: Bool) -> Double {
+        if attempt == 1 { return diedSilently ? 0.5 : 2 }
+        return alone && !hasLogin && attempt <= 12 ? 5 : min(Double(attempt - 1) * 10, 60)
     }
 
     /// This many failed reconnects, then the next VPN takes over (Settings → VPN → Smart Connect).
@@ -1899,6 +2202,8 @@ final class VPNManager: ObservableObject {
     static let failoverCooldown: TimeInterval = 5 * 60
     private var watchdogRestarts: [UUID: [Date]] = [:]
     private var lastFailover: Date?
+    /// When the log last said that a failover had nowhere to go: once in 10 minutes is enough.
+    private var lastNowhere: Date?
 
     /// `restarts` includes the one that just happened. Pure, so a check can run it.
     nonisolated static func tooUnstable(restarts: [Date], now: Date, lastFailover: Date?) -> Bool {
@@ -1915,16 +2220,39 @@ final class VPNManager: ObservableObject {
         all.filter { $0.isOtherVPN && ($0.id == id || !off.contains($0.id)) }
     }
 
-    private func failOver(from s: TunnelSession) -> Bool {
+    /// A VPN that did not come up while the kill switch blocks (the user switched to one whose server is down): the next
+    /// VPN takes over, as for a drop, instead of a Mac left blocked with no VPN (Outline, 4 min, 2026-12-19 18:10).
+    private func failOverWhileBlocked(_ s: TunnelSession, _ why: String) -> Bool {
+        killSwitchActive && !s.failedOver && failOver(from: s, why: why)
+    }
+
+    /// The failover that is going on. Its `origin` may have its server repaired once another one is up (ServerRepair).
+    private var chain = FailoverChain()
+    /// The VPN whose own retry just failed, and when (uptime), until another one is up (OwnRetries).
+    private var retryFailed: (vpn: UUID, up: TimeInterval)?
+
+    private func failOver(from s: TunnelSession, why: String) -> Bool {
         let all = Self.failoverRing(ConnectionStore.shared.connections, off: ConnectionStore.shared.smartOff, from: s.connection.id)
         // A Smart Connect run is already choosing the next VPN: a second switch would stop the one it is trying.
         guard !MainActor.assumeIsolated({ SmartConnect.shared.running }) else { return false }
-        guard ConnectionStore.shared.autoFailover, s.connection.isOtherVPN,
-              let i = all.firstIndex(where: { $0.id == s.connection.id }), all.count > 1 else { return false }
+        // Always on since 2026-12-17: switching to the next VPN is part of Smart Connect (the old autoFailover switch is ignored).
+        guard s.connection.isOtherVPN, let i = all.firstIndex(where: { $0.id == s.connection.id }) else { return false }
+        guard all.count > 1 else {
+            if lastNowhere.map({ Date().timeIntervalSince($0) > 600 }) ?? true {
+                lastNowhere = Date()
+                let off = ConnectionStore.shared.connections.filter { $0.isOtherVPN && $0.id != s.connection.id }.count
+                Log.shared.write("[\(s.name)] \(why); no other saved VPN is switched on in Smart Connect, so there is none to switch to", level: .error)
+                Diag.event("failover.none", ["name": s.name, "why": why, "switchedOff": off, "blocked": killSwitchActive])
+            }
+            return false
+        }
+        chain.leave(s.connection.id, started: s.failedOver, up: ProcessInfo.processInfo.systemUptime)
         // The best-scored of the others (Smart Connect's scores), else the next in the list.
-        let nextID = SmartConnect.failoverNext(ring: all.map(\.id), from: s.connection.id) ?? all[(i + 1) % all.count].id
+        let nextID = SmartConnect.failoverNext(ring: all.map(\.id), from: s.connection.id, chain: chain) ?? all[(i + 1) % all.count].id
         let next = all.first { $0.id == nextID } ?? all[(i + 1) % all.count]
-        Log.shared.write("[\(s.name)] still down after \(Self.failoverAfter) tries; failing over to \(next.name)", level: .error)
+        Log.shared.write("[\(s.name)] \(why); failing over to \(next.name)", level: .error)
+        Diag.event("failover", ["from": s.name, "to": next.name, "ring": all.map(\.name), "blocked": killSwitchActive, "networkUp": networkUp,
+                                "started": s.failedOver, "tried": s.reconnectAttempt, "again": chain.retries(next.id)])
         lastFailover = Date()
         watchdogRestarts[s.connection.id] = nil
         connect(next)
@@ -1985,6 +2313,13 @@ final class VPNManager: ObservableObject {
         let wasUp = networkUp
         networkSignature = sig
         networkUp = up
+        offline.network(up: up, at: ProcessInfo.processInfo.systemUptime)
+        Diag.event("network", ["online": up, "signature": sig, "first": first])
+        MainActor.assumeIsolated { SmartLearner.shared.networkChanged() }
+        Self.networkSnapshot()
+        // NetBird's servers follow the new router, with or without a V2Ray VPN to reconnect.
+        if up, !Self.netbirdServerIPs.isEmpty { DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { Self.refreshNetBirdServers(askNetwork: false) } }
+        if up, ConnectionStore.shared.antiBan { AntiBan.apply() }   // a new Wi-Fi or Ethernet port gets the block too
         if first { return }   // the monitor's first report describes the network FiveT started on
         // Every change restarts the settle timer: a burst of changes (roaming, DHCP) acts once.
         networkTimer?.invalidate(); networkTimer = nil
@@ -2008,15 +2343,23 @@ final class VPNManager: ObservableObject {
     /// check, and each at most once per `networkLaunchSpacing`), reconnect the tunnels that ran over
     /// a network the Mac has left, and probe the other tunnels that are up: on the same address
     /// behind another router, a probe's packet meets a gateway that no longer knows the
-    /// connection, its reset ends openfortivpn at once, and auto-reconnect takes over.
+    /// connection, its reset ends openfortivpn at once, and the reconnect takes over.
     private func networkSettled() {
         networkTimer = nil
         guard networkUp, !asleep else { return }   // asleep: didWake starts what is waiting
+        MainActor.assumeIsolated { SmartConnect.shared.retrySoon() }
         checkTunnelsMoved()
         let now = Date()
+        // A try still under way is left alone; if it then finds no name, the usual wait applies (S64). Logged to see how often.
+        for s in live where !s.external && !s.stopRequested && s.status.phase == .connecting && (s.process != nil || s.resolving) {
+            Diag.event("network.trying", ["name": s.name])
+        }
         for s in live where !s.external && s.process == nil && !s.stopRequested && !s.checkingCert && s.status.phase == .connecting
                             && (s.waitingForNetwork || s.reconnectTimer != nil) {
-            if let last = s.lastNetworkLaunch, now.timeIntervalSince(last) < Self.networkLaunchSpacing {
+            let since = s.lastNetworkLaunch.map { now.timeIntervalSince($0) }
+            let early = since.map { $0 < Self.networkLaunchSpacing } ?? false
+            if early { Diag.event("network.early", ["name": s.name, "since": since ?? 0, "nameNotFound": s.nameNotFound, "used": s.earlyLaunchUsed]) }
+            guard Self.networkMayLaunch(since: since, nameNotFound: s.nameNotFound, used: s.earlyLaunchUsed) else {
                 // Started by a network change a moment ago: the usual back-off, not the offline wait.
                 if s.waitingForNetwork {
                     s.waitingForNetwork = false
@@ -2025,14 +2368,24 @@ final class VPNManager: ObservableObject {
                 continue
             }
             s.lastNetworkLaunch = now
+            s.earlyLaunchUsed = early
             Log.shared.write("[\(s.name)] network is up; reconnecting now")
             launch(ConnectionStore.shared.connection(id: s.connection.id) ?? s.connection, in: s)
         }
-        if ConnectionStore.shared.watchdog, live.contains(where: { !$0.external && $0.status.phase == .connected }) {
+        if live.contains(where: { !$0.external && $0.status.phase == .connected }) {
             if let last = lastPathProbe, now.timeIntervalSince(last) < Self.watchdogInterval { return }
             lastPathProbe = now
             probeTunnels()
         }
+    }
+
+    /// Whether a network change may start a reconnect now, `since` seconds after the last one it started (nil: none yet).
+    /// After a wake macOS can report the network before the Mac has its IPv4 address: the try then finds no name, and the
+    /// address coming in half a second later was held back for 10 s (report 41, 2026-12-27 22:15: 13 s). Such a try reached
+    /// no server, so one more may follow at once; only one, or a flapping Wi-Fi would bypass the back-off. Pure, for the self-check.
+    nonisolated static func networkMayLaunch(since: TimeInterval?, nameNotFound: Bool, used: Bool) -> Bool {
+        guard let since, since < networkLaunchSpacing else { return true }
+        return nameNotFound && !used
     }
 
     /// Checks the tunnels' networks once a report has had `networkSettleDelay` for DHCP. Armed by
@@ -2064,27 +2417,9 @@ final class VPNManager: ObservableObject {
     /// The Mac has left the network `s` ran over (`address`, e.g. "en0 192.168.1.20", is gone): the
     /// tunnel is dead although openfortivpn still reports it up, and cannot recover by itself. It
     /// comes back on the network the Mac has now, the way a drop does (after 2 s, then with
-    /// retries). With Settings → General → "Reconnect when the connection drops" off, it is
-    /// disconnected instead and the menu says why: no zombie "connected" line.
+    /// retries).
     private func tunnelLostItsNetwork(_ s: TunnelSession, address: String) {
-        if ConnectionStore.shared.autoReconnect {
-            restart(s, reason: "network changed", why: "Network changed", level: .info)
-        } else {
-            stop(s, telling: "\(s.name) disconnected: the Mac moved to another network. Click it to connect again.")
-        }
-    }
-
-    /// Disconnects a tunnel for good and says why in the menu, as a failed connect does.
-    private func stop(_ s: TunnelSession, telling message: String) {
-        s.relaunch = nil
-        s.restartRequested = false
-        if s.blockOnExit != nil { blockInternet(for: s) }   // nobody asked for this stop
-        stop(s)
-        let message = killSwitchActive
-            ? message + " The kill switch keeps the Mac's internet blocked until you connect again or choose Unblock Internet in FiveT's menu." : message
-        Log.shared.write("[\(s.name)] \(message)", level: .error)
-        ConnectionStore.shared.mutate(id: s.connection.id) { $0.lastError = message }
-        lastError = message
+        restart(s, reason: "network changed", why: "Network changed", level: .info)
     }
 
     // MARK: Failed-login limit
@@ -2116,7 +2451,7 @@ final class VPNManager: ObservableObject {
         if let other = untriedOTPMode(for: c) {
             text += " Those logins had the one-time code \(Self.describe(c.otpMode)); in the next one it is \(Self.describe(other))."
         }
-        return text + " Check the password and the one-time code in Settings → \(c.isOpenVPN ? "VPN" : "Forti") (and that the Mac's clock is right), then click \(c.name) in FiveT's menu."
+        return text + " Check the password and the one-time code in Settings → Connections (and that the Mac's clock is right), then click \(c.name) in FiveT's menu."
             + lastConnectedNote(c)
     }
 
@@ -2138,6 +2473,7 @@ final class VPNManager: ObservableObject {
         s.loginFailedThisRun = true
         let n = LoginGuard.shared.recordFailure(c.loginGuardKey, connection: c.id, otpMode: c.usesTOTP ? c.otpMode : nil,
                                                 rejected: isAuthFailure(s.lastErrorLine))
+        ConnectionStore.shared.mutate(id: c.id) { $0.loginFailedAt = Date() }
         Log.shared.write("[\(s.name)] login to \(c.loginGuardKey) failed (\(n) in a row; FiveT stops at \(LoginGuard.limit))", level: .error)
     }
 
@@ -2180,9 +2516,11 @@ final class VPNManager: ObservableObject {
     /// Runs while any FiveT-started tunnel exists.
     private func updateWatchdog() {
         let wanted = live.contains { !$0.external }
+        let every = live.contains { !$0.external && $0.connection.isOtherVPN } ? Self.watchdogInterval : Self.fortiProbeEvery
+        if let t = watchdogTimer, t.timeInterval != every { t.invalidate(); watchdogTimer = nil }
         if wanted && watchdogTimer == nil && !asleep {   // asleep: didWake starts it
-            let t = Timer(timeInterval: Self.watchdogInterval, repeats: true) { [weak self] _ in self?.probeTunnels() }
-            t.tolerance = Self.watchdogInterval / 5   // a probe a few seconds late is as good, and shares a wake-up
+            let t = Timer(timeInterval: every, repeats: true) { [weak self] _ in self?.countData(); self?.probeTunnels(tick: true) }
+            t.tolerance = every / 5   // a probe a few seconds late is as good, and shares a wake-up
             RunLoop.main.add(t, forMode: .common)
             watchdogTimer = t
         } else if !wanted, let t = watchdogTimer {
@@ -2191,16 +2529,32 @@ final class VPNManager: ObservableObject {
         }
     }
 
+    /// What each tunnel carried since the last look (DataUse). Not the watchdog's work, but its pace.
+    func countData() {
+        let up = live.compactMap { s in
+            s.status.network.flatMap { n in s.process.flatMap { p in
+                s.external || s.userRun || n.interface.isEmpty ? nil : (vpn: s.connection.id, pid: p.processIdentifier, card: n.interface)
+            } }
+        }
+        MainActor.assumeIsolated { DataUseStore.shared.read(up) }
+    }
+
     /// Asks each connected tunnel's DNS server one question through the tunnel. pppd only notices
     /// a dead tunnel when the gateway says goodbye; after a network change or a sleep it can sit
     /// "connected" for many minutes carrying nothing. Three silent probes in a row tear the tunnel
-    /// down and bring it back. Off in Settings → General.
-    private func probeTunnels() {
+    /// down and bring it back.
+    private func probeTunnels(only: TunnelSession? = nil, tick: Bool = false) {
         // Without a network no tunnel can answer: counting that as misses would tear down tunnels
         // that may well survive a short Wi-Fi drop. The first probe after it is back decides.
-        guard ConnectionStore.shared.watchdog, networkUp, !asleep else { return }
+        guard networkUp, !asleep else { return }
         let epoch = sleepCount
-        for s in live where !s.external && s.status.phase == .connected && !s.probing {
+        let now = Date()
+        for s in live where !s.external && s.status.phase == .connected && !s.probing && (only == nil || s === only) {
+            // Forti keeps its 20 s pace, misses or not: each Forti restart is a login, and some gateways ban after 3.
+            if tick, !s.connection.isOtherVPN, let last = s.lastProbeAt, now.timeIntervalSince(last) < Self.fortiProbeEvery - 2 { continue }
+            // Smart Connect's tests (side Xrays, downloads) can fill the link: a miss then says nothing about the VPN.
+            if s.connection.isOtherVPN, MainActor.assumeIsolated({ SmartConnect.shared.running || SmartConnect.shared.looking }) { continue }
+            s.lastProbeAt = now
             let server: String, name: String
             let check: () -> Bool
             if s.connection.isV2Ray {
@@ -2225,22 +2579,25 @@ final class VPNManager: ObservableObject {
             }
             s.probing = true
             DispatchQueue.global(qos: .utility).async { [weak self, weak s] in
+                let started = Date()
                 let alive = check()
+                let ms = Date().timeIntervalSince(started) * 1000
                 DispatchQueue.main.async {
                     guard let self, let s else { return }
                     s.probing = false
                     // Sent before a sleep: its answer (or its silence) says nothing about the tunnel now.
                     guard epoch == self.sleepCount, !self.asleep else { return }
                     guard s.status.phase == .connected, self.live.contains(where: { $0 === s }) else { return }
+                    Diag.event("probe", ["name": s.name, "ok": alive, "ms": ms, "misses": s.probeFailures, "wakeCheck": s.wakeCheck, "target": server])
+                    if s.connection.isOtherVPN { self.noteProbeTime(alive ? ms : 9999, s) }
                     if alive {
-                        if s.probeFailures > 0 { Log.shared.write("[\(s.name)] watchdog: \(server) answers again") }
-                        else if !s.watchdogAnnounced { Log.shared.write("[\(s.name)] watchdog: watching the tunnel via \(server) (\(name))") }
+                        if s.connection.isOtherVPN { MainActor.assumeIsolated { SmartLearner.shared.alive(s.connection.id) } }
+                        if s.probeFailures == 0, !s.watchdogAnnounced { Log.shared.write("[\(s.name)] watchdog: watching the tunnel via \(server) (\(name))") }
                         s.watchdogAnnounced = true
-                        s.probeFailures = 0
-                        s.wakeCheck = false
-                        if s.status.health != nil { s.status.health = nil }
+                        self.missesOver("answered again", s)
                         return
                     }
+                    self.outageBegins(s.wakeCheck ? "silent after the wake" : "probe missed", s, at: started)
                     if s.wakeCheck {
                         // After a sleep, silence almost always means the gateway has dropped the
                         // session, and a firewall on the way discards the packets rather than
@@ -2252,23 +2609,74 @@ final class VPNManager: ObservableObject {
                         return
                     }
                     s.probeFailures += 1
-                    let silent = Int(Double(s.probeFailures) * Self.watchdogInterval)
+                    if s.firstMissAt == nil { s.firstMissAt = started }
+                    let silent = Int(Date().timeIntervalSince(s.firstMissAt ?? started))
+                    let limit = Self.missesToRestart(s.connection)
                     s.status.health = "not answering for \(silent)s"
-                    Log.shared.write("[\(s.name)] watchdog: \(server) did not answer (\(s.probeFailures)/\(Self.watchdogFailures))", level: .error)
-                    if s.probeFailures >= Self.watchdogFailures {
+                    Log.shared.write("[\(s.name)] watchdog: \(server) did not answer (\(s.probeFailures)/\(limit))", level: .error)
+                    if s.probeFailures == 1, s.connection.isV2Ray, Diag.enabled {
+                        // Shadow mode: a dead server takes 12-15 s to notice, most of the 15 s a drop may last. Would asking after
+                        // 1 s find it sooner, or restart VPNs that recover by themselves? Only logged, the recheck below decides.
+                        let port = s.appProxyPort, pid = s.process?.processIdentifier, vpn = s.name
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+                            let asked = Date()
+                            let ok = Self.v2rayCarriesTraffic(timeout: 5, socksPort: port, ownerPID: pid)
+                            Diag.event("probe.early", ["name": vpn, "ok": ok, "ms": Date().timeIntervalSince(asked) * 1000])
+                        }
+                    }
+                    if s.probeFailures < limit, s.connection.isOtherVPN {
+                        // Asked again soon, not at the next tick: a dead VPN is restarted in ~10-15 s, not a minute.
+                        s.recheckTimer?.invalidate()
+                        let t = Timer(timeInterval: Self.recheckAfterMiss, repeats: false) { [weak self, weak s] _ in
+                            guard let self, let s else { return }
+                            s.recheckTimer = nil
+                            self.probeTunnels(only: s)
+                        }
+                        RunLoop.main.add(t, forMode: .common)
+                        s.recheckTimer = t
+                    }
+                    if s.probeFailures >= limit {
                         let now = Date()
                         let id = s.connection.id
                         let recent = (self.watchdogRestarts[id] ?? []).filter { now.timeIntervalSince($0) < Self.unstableWindow } + [now]
                         self.watchdogRestarts[id] = recent
                         if Self.tooUnstable(restarts: recent, now: now, lastFailover: self.lastFailover) {
                             Log.shared.write("[\(s.name)] went silent \(recent.count) times in \(Int(Self.unstableWindow / 60)) min", level: .error)
-                            if self.failOver(from: s) { return }
+                            if self.failOver(from: s, why: "unstable") { return }
                         }
+                        // Not while the Mac has no network: then it is not the server, and the VPN waits for the network (restart).
+                        if self.networkUp, let n = MainActor.assumeIsolated({ SmartLearner.shared.retries.hopeless(id, at: now) }),
+                           self.failOver(from: s, why: "silent, and its own retry failed the last \(n) times") {
+                            Diag.event("retry.skip", ["name": s.name, "fails": n])
+                            return
+                        }
+                        s.diedSilently = s.connection.isOtherVPN
                         self.restart(s, reason: "tunnel stopped answering (\(server) silent for \(silent)s)")
                     }
                 }
             }
         }
+    }
+
+    /// The tunnel answers: the misses before it, the outage and the wake are over.
+    private func missesOver(_ how: String, _ s: TunnelSession) {
+        if s.probeFailures > 0 {
+            outageEnds(how, s)
+            Log.shared.write("[\(s.name)] watchdog: the tunnel answers again")
+        }
+        wakeRecovered("tunnel answered after the wake", s)
+        s.probeFailures = 0
+        s.firstMissAt = nil
+        s.wakeCheck = false
+        if s.status.health != nil { s.status.health = nil }
+    }
+
+    /// Smart Connect's own test got an answer through the VPN that is up. The watchdog does not ask while it tests, so a
+    /// drop that was over in 3 s was counted until the test had ended (27 s, 2026-12-26 12:22).
+    func answered(_ id: UUID) {
+        guard let s = session(for: id), s.status.phase == .connected, s.probeFailures > 0 else { return }
+        s.recheckTimer?.invalidate(); s.recheckTimer = nil
+        missesOver("answered Smart Connect's test", s)
     }
 
     /// True when packets flow through the tunnel: its DNS server answered at all (NXDOMAIN and
@@ -2286,12 +2694,330 @@ final class VPNManager: ObservableObject {
     /// ("Network changed, reconnecting…"); without one the line reads as after a drop.
     private func restart(_ s: TunnelSession, reason: String, why: String? = nil, level: LogLevel = .error) {
         Log.shared.write("[\(s.name)] \(reason); reconnecting", level: level)
+        outageBegins(reason, s)
+        Diag.event("restart", ["name": s.name, "reason": reason, "blocked": killSwitchActive])
         s.restartRequested = true
         s.restartWhy = why
         s.probeFailures = 0
+        s.firstMissAt = nil
         if s.blockOnExit != nil { blockInternet(for: s) }   // before its routes go, so nothing slips out
         stop(s)
         s.status.detail = why.map { "\($0), reconnecting…" } ?? "Not answering, reconnecting…"
+    }
+
+    // MARK: Remembered server addresses
+
+    /// The addresses each VPN server name had when its tunnel last came up, for when the Mac's DNS gives none or
+    /// only private ones (a filtered network's fake answer). After a drop that DNS often failed for minutes, and the
+    /// reconnect and the failover both failed with it (2026-12-12 to 12-17). Only names with a public address are
+    /// kept; an entry older than `rememberFor` is not used. A server that has moved fails its connect, and the next
+    /// try asks the DNS again.
+    private static let rememberedKey = "serverAddresses"
+    static let rememberFor: TimeInterval = 30 * 86_400
+
+    static func remember(_ found: [String: [String]]) {
+        let keep = found.mapValues { $0.filter { !isPrivateOrLocal($0) }.prefix(4).map { $0 } }.filter { !$0.value.isEmpty }
+        guard !keep.isEmpty else { return }
+        var all = UserDefaults.standard.dictionary(forKey: rememberedKey) as? [String: [String: Any]] ?? [:]
+        let now = Date().timeIntervalSince1970
+        for (name, ips) in keep { all[name] = ["ips": ips, "at": now] }
+        all = all.filter { now - (($0.value["at"] as? Double) ?? 0) < rememberFor }   // old names go
+        UserDefaults.standard.set(all, forKey: rememberedKey)
+    }
+
+    static func rememberedAddresses(_ name: String) -> [String]? {
+        guard let e = (UserDefaults.standard.dictionary(forKey: rememberedKey) as? [String: [String: Any]])?[name],
+              let ips = e["ips"] as? [String], let at = e["at"] as? Double,
+              Date().timeIntervalSince1970 - at < rememberFor else { return nil }
+        return ips
+    }
+
+    /// The lookup with the remembered addresses filled in where it had none or only private ones; `used` names them.
+    static func withRemembered(_ found: [String: [String]], names: [String], keepAnswer: Set<String> = []) -> (found: [String: [String]], used: [String]) {
+        var out = found, used: [String] = []
+        for name in names {
+            if keepAnswer.contains(name), !(found[name] ?? []).isEmpty { continue }
+            let (ips, from) = choose(found: found[name] ?? [], remembered: rememberedAddresses(name))
+            if from { out[name] = ips; used.append(name) }
+        }
+        return (out, used)
+    }
+
+    /// Pure, for the self-check: the remembered addresses replace an answer that is empty or only private; a
+    /// private answer with nothing remembered stays (a VPN server on the local network, given by name).
+    nonisolated static func choose(found: [String], remembered: [String]?) -> (ips: [String], remembered: Bool) {
+        guard let r = remembered, !r.isEmpty else { return (found, false) }
+        if found.isEmpty || found.allSatisfy(isPrivateOrLocal) { return (r, true) }
+        return (found, false)
+    }
+
+    // MARK: Outages (Diag logs them, Smart Connect's history counts them)
+
+    /// The felt outage of the VPN: from its first sign (a missed probe, the program ending, a restart) to the next
+    /// VPN up or the probe answering again. `up` is the uptime then, so time asleep is not counted.
+    private var outage: (start: Date, up: TimeInterval, cause: String, from: String)?
+    /// When the Mac had no network at all: that part of an outage is logged too (`offlineSeconds`, still counted in the others).
+    private var offline = OfflineClock()
+    /// The uptime at the last wake with a VPN in use, until it carries traffic again.
+    private var wokeAt: TimeInterval?
+
+    private func outageBegins(_ cause: String, _ s: TunnelSession, at start: Date = Date()) {
+        guard outage == nil, s.connection.isOtherVPN else { return }
+        if cause == "probe missed" || cause == "program ended" { MainActor.assumeIsolated { SmartLearner.shared.dropped(s.connection.id) } }
+        let back = Date().timeIntervalSince(start)
+        outage = (start, ProcessInfo.processInfo.systemUptime - back, cause, s.name)
+        Diag.event("outage.start", ["cause": cause, "name": s.name, "blocked": killSwitchActive])
+    }
+
+    private func outageEnds(_ how: String, _ s: TunnelSession) {
+        guard let o = outage, s.connection.isOtherVPN else { return }
+        outage = nil
+        let now = ProcessInfo.processInfo.systemUptime
+        Diag.event("outage", ["cause": o.cause, "from": o.from, "to": s.name, "how": how, "seconds": Date().timeIntervalSince(o.start),
+                              "awakeSeconds": now - o.up, "offlineSeconds": offline.seconds(from: o.up, to: now), "blocked": killSwitchActive])
+    }
+
+    private func wakeRecovered(_ how: String, _ s: TunnelSession) {
+        guard let w = wokeAt, s.connection.isOtherVPN else { return }
+        wokeAt = nil
+        Diag.event("wake.recovered", ["how": how, "name": s.name, "seconds": ProcessInfo.processInfo.systemUptime - w])
+    }
+
+    func clearDiagClocks(_ why: String) {
+        guard outage != nil || wokeAt != nil else { return }
+        Diag.event("outage.cancel", ["why": why])
+        outage = nil
+        wokeAt = nil
+    }
+
+    /// The DNS servers and the default route now, off the main thread (each is a command).
+    private static func networkSnapshot() {
+        guard Diag.enabled else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let route = Setup.run("/sbin/route", ["-n", "get", "default"]).output
+            func field(_ key: String) -> String {
+                route.split(separator: "\n").first { $0.trimmingCharacters(in: .whitespaces).hasPrefix(key + ":") }
+                    .map { $0.split(separator: ":", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? "" } ?? ""
+            }
+            Diag.event("network.snapshot", ["systemDNS": systemDNSServers(), "networkDNS": networkDNSServers(),
+                                            "gateway": field("gateway"), "interface": field("interface"),
+                                            "addresses": (localIPv4Addresses() ?? [:]).map { "\($0.value) \($0.key)" }.sorted()])
+        }
+    }
+
+    // MARK: NetBird's servers stay off the V2Ray tunnel
+
+    private static let netbirdLock = NSLock()
+    private static var netbirdIPs: [String] = []
+    private static var netbirdDNSWas: String?
+    private static var netbirdWatch: DispatchSourceTimer?
+
+    /// The public IPv4 addresses of NetBird's own servers (management, signal, relay), as last found.
+    static var netbirdServerIPs: [String] { netbirdLock.lock(); defer { netbirdLock.unlock() }; return netbirdIPs }
+
+    /// Asks NetBird which servers it uses and looks them up (off the main thread). Kept: what was found last time,
+    /// when NetBird is not up or the lookup finds nothing (a reconnect on a network whose DNS does not answer yet).
+    static func refreshNetBirdServers(askNetwork: Bool) {
+        guard let bin = NetBird.binary else { return }
+        let out = Setup.run(bin, ["status", "--json"])
+        // Only while NetBird is connected: otherwise its addresses get no route and no hole in a block.
+        guard out.status == 0, NetBird.parse(out.output)?.connected == true else { forgetNetBirdServers(); return }
+        let hosts = NetBird.serverHosts(out.output)
+        let ips: [String]
+        if askNetwork {
+            // While a block is on, names are asked of the network's own DNS, which could name any address: only what was
+            // found before, through NetBird's DNS (the Mac's resolver while NetBird is up), is routed again.
+            ips = netbirdServerIPs
+        } else {
+            let found = hosts.isEmpty ? [] : lookUp(hosts).values.flatMap { $0 }
+            ips = Array(Set(found.filter { isIPv4($0) && !isPrivateOrLocal($0) })).sorted().prefix(8).map { $0 }
+        }
+        guard !ips.isEmpty else { return }
+        netbirdLock.lock()
+        let old = netbirdIPs
+        netbirdIPs = ips
+        netbirdLock.unlock()
+        let gone = old.filter { !ips.contains($0) }
+        if !gone.isEmpty { _ = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath, "direct-host", "delete"] + gone) }
+        // Each time: the router may be another one since (a new Wi-Fi).
+        let r = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath, "direct-host", "add"] + ips)
+        let router = r.output.trimmed
+        if ips != old || r.status != 0 {
+            Log.shared.write(r.status == 0 ? "NetBird's servers (\(hosts.joined(separator: ", ")): \(ips.joined(separator: ", "))) go straight to the router \(router), off the V2Ray tunnel"
+                                           : "NetBird's servers could not be routed around the VPN (\(r.status)): \(router)", level: r.status == 0 ? .info : .error)
+        }
+        Diag.event("netbird.servers", ["hosts": hosts, "ips": ips, "routed": r.status == 0, "router": router])
+    }
+
+    /// NetBird is down: its servers' routes go, and a block no longer lets them through.
+    static func forgetNetBirdServers() {
+        netbirdLock.lock()
+        let old = netbirdIPs
+        netbirdIPs = []
+        netbirdLock.unlock()
+        guard !old.isEmpty else { return }
+        _ = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath, "direct-host", "delete"] + old)
+        Log.shared.write("NetBird is not connected: its servers' routes around the VPN are removed")
+        Diag.event("netbird.servers", ["hosts": [String](), "ips": [String](), "routed": false, "router": ""])
+    }
+
+    /// Every 30 s once a V2Ray VPN has started: NetBird's servers keep their route around the VPN whenever NetBird is
+    /// connected, also when it connects after the VPN (it came back 7 s after Eleph and its server went through the
+    /// tunnel all night, 2026-12-19), and lose it when NetBird is down. Beta: logs NetBird's DNS health on each change.
+    static func watchNetBird() {
+        // The Mac's DNS entry and routes for NetBird belong to the installed FiveT. A test copy that took them gave them back
+        // when it quit, and names went wrong until the installed one looked again (2026-12-24).
+        guard !ConnectionStore.testCopy, netbirdWatch == nil, let bin = NetBird.binary else { return }
+        let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        t.schedule(deadline: .now() + 5, repeating: 30, leeway: .seconds(10))
+        var wasDown = false, wasSilent = 0
+        t.setEventHandler {
+            let out = Setup.run(bin, ["status", "--json"])
+            let connected = out.status == 0 && NetBird.parse(out.output)?.connected == true
+            func via(_ ip: String) -> String {
+                Setup.run("/sbin/route", ["-n", "get", ip]).output.split(separator: "\n")
+                    .first { $0.trimmingCharacters(in: .whitespaces).hasPrefix("interface:") }
+                    .map { String($0.split(separator: ":").last ?? "").trimmingCharacters(in: .whitespaces) } ?? "none"
+            }
+            let known = netbirdServerIPs
+            if !connected {
+                if !known.isEmpty { forgetNetBirdServers() }
+            } else if known.isEmpty || !via(known[0]).hasPrefix("en") {
+                // While the kill switch blocks, only the addresses found before are routed again (see refreshNetBirdServers).
+                refreshNetBirdServers(askNetwork: FileManager.default.fileExists(atPath: Setup.killSwitchTokenFile))
+            }
+            frontNetBirdDNS(connected ? NetBird.dnsProbe(out.output)?.server : nil)
+            guard Diag.enabled else { return }
+            let flag = out.status == 0 ? NetBird.dnsHealth(out.output) ?? "none" : "down"
+            var health = flag
+            var why = "", probeServer = "", probeHost = ""
+            if connected, let p = NetBird.dnsProbe(out.output) {
+                // Any answer counts, a name without an address too: the DNS answered.
+                let r = NetTools.query(host: p.host, server: p.server)
+                why = r.error ?? ""
+                (probeServer, probeHost) = (p.server, p.host)
+                health = r.error == nil || r.error == "no A record" ? "1/1" : "0/1"
+            }
+            func note() {
+                netbirdLock.lock()
+                let was = netbirdDNSWas
+                netbirdDNSWas = health
+                netbirdLock.unlock()
+                guard health != was else { return }
+                Diag.event("netbird.dns", ["available": health, "flag": flag, "was": was ?? "", "serverVia": netbirdServerIPs.first.map(via) ?? "unknown", "why": why, "server": probeServer, "recheck": 3])
+                // Slow or silent? The checks wait 2 s, so on a slow line an answer after 3 s reads as none (report 30,
+                // 2026-12-27 03:50). Asked once per gap with 10 s to answer, beside the checks: ms is -1 without an answer.
+                guard health == "0/1", !probeHost.isEmpty else { return }
+                let (host, server) = (probeHost, probeServer)
+                DispatchQueue.global(qos: .utility).async {
+                    let asked = Date()
+                    let r = NetTools.query(host: host, server: server, seconds: 10)
+                    let answered = r.error == nil || r.error == "no A record"
+                    Diag.event("netbird.dns.late", ["ms": answered ? Int(Date().timeIntervalSince(asked) * 1000) : -1, "why": answered ? "" : r.error ?? ""])
+                }
+            }
+            note()
+            // At every tick of a gap or while all peers are silent, once after it, and when peers go silent or come back: whether NetBird's own links were
+            // dead (old handshakes, nothing received) or only what is behind them (2026-12-26: 52 min, cause not in any log).
+            if connected, let l = NetBird.link(out.output) {
+                if health == "0/1" || wasDown || l.allSilent || l.silent != wasSilent {
+                    Diag.event("netbird.link", ["dns": health, "peers": l.peers, "silent": l.silent, "relayed": l.relayed, "handshake": l.handshake ?? -1,
+                                                "received": l.received, "relays": l.relays, "management": l.management, "signal": l.signal])
+                }
+                wasSilent = l.silent
+            }
+            wasDown = health == "0/1"
+            // A failed check is asked again every 3 s, or every short gap would read as the 30 s to the next tick. Done before that tick.
+            guard health == "0/1", let p = NetBird.dnsProbe(out.output) else { return }
+            let until = Date().addingTimeInterval(22)
+            while health == "0/1", Date() < until {
+                Thread.sleep(forTimeInterval: 3)
+                let r = NetTools.query(host: p.host, server: p.server)
+                if r.error == nil || r.error == "no A record" { health = "1/1"; why = ""; note() }
+            }
+        }
+        t.resume()
+        netbirdWatch = t
+    }
+
+    /// NetBird's DNS answers every name on the Mac (its catch-all entry ranks before the VPN's), and while the company's
+    /// other link is down it answers blocked sites with the filter's page (2026-12-20: bluepigeon.pages.dev, bbc.com
+    /// got 10.10.34.x through a working VPN). FiveT's smart DNS takes that entry: NetBird's answer for an address NetBird
+    /// routes, the normal (VPN's) DNS's for the rest, also while NetBird's DNS does not answer. NetBird's own domain
+    /// list stays its own. Checked on every NetBird tick (30 s): NetBird writes its entry again now and then.
+    private static var netbirdFront: (server: String, routes: [String])?
+    private static func frontNetBirdDNS(_ server: String?) {
+        netbirdLock.lock(); let was = netbirdFront; netbirdLock.unlock()
+        guard let server else {
+            if was != nil {
+                netbirdLock.lock(); netbirdFront = nil; netbirdLock.unlock()
+                SmartDNS.shared.set("netbird", nil)
+            }
+            return
+        }
+        let iface = Setup.run("/sbin/route", ["-n", "get", server]).output.split(separator: "\n")
+            .first { $0.trimmingCharacters(in: .whitespaces).hasPrefix("interface:") }
+            .map { String($0.split(separator: ":").last ?? "").trimmingCharacters(in: .whitespaces) } ?? ""
+        guard iface.hasPrefix("utun") else { return }
+        let routes = Self.routes(via: iface, excluding: "")
+        if was?.server != server || was?.routes != routes {
+            SmartDNS.shared.set("netbird", SmartDNS.Company(name: "NetBird", servers: [server], routes: routes))
+        }
+        netbirdLock.lock(); netbirdFront = (server, routes); netbirdLock.unlock()
+        guard let here = SmartDNS.netbirdEntryPointsHere(), !here else { return }
+        let r = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath, "netbird-dns", "front"])
+        Diag.event("netbird.smartdns", ["ok": r.status == 0, "server": server, "routes": routes.count, "output": r.output.trimmed])
+        if r.status == 0 {
+            Log.shared.write("NetBird: smart dns answers every name now (\(server) for the \(routes.count) networks NetBird carries, the normal DNS for the rest)")
+        } else {
+            Log.shared.write("NetBird: smart dns could not take NetBird's DNS (\(r.status)): \(r.output.trimmed)", level: .error)
+        }
+    }
+
+    /// A VPN came up: the Mac's DNS cache may hold answers from the moments without one (the Iranian filter's address
+    /// for blocked sites), which it would keep using over the VPN until they expire (2026-12-22: SoundCloud, 30 min).
+    static func flushDNSCache(_ name: String) {
+        DispatchQueue.global(qos: .utility).async { emptyDNSCache(["name": name]) }
+    }
+
+    /// Returns when it is done, so the next check asks afresh. Off the main thread. `about`: for the Diag line.
+    static func emptyDNSCache(_ about: [String: Any]) {
+        let r = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath, "dns-flush"])
+        Diag.event("dns.flush", about.merging(["ok": r.status == 0]) { a, _ in a })
+    }
+
+    /// At quit: NetBird keeps running without FiveT, so its entry gets its own DNS server back.
+    static func restoreNetBirdDNS() {
+        netbirdLock.lock(); let f = netbirdFront; netbirdLock.unlock()
+        guard let f, SmartDNS.netbirdEntryPointsHere() == true else { return }
+        _ = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath, "netbird-dns", "restore", f.server])
+    }
+
+    /// A V2Ray run whose server carried no traffic: where its server's packets and the default route went, and what the
+    /// other tunnels were doing (the kill switch case: Xray never came back while a Forti tunnel over it kept retrying).
+    private func noTrafficSnapshot(_ s: TunnelSession) {
+        guard Diag.enabled else { return }
+        let others = live.filter { $0 !== s }.map { "\($0.name) \($0.status.phase) attempt \($0.reconnectAttempt)" }
+        let servers = s.serverIPs, blocked = killSwitchActive, allow = blockArgs, attempt = s.reconnectAttempt, name = s.name
+        DispatchQueue.global(qos: .utility).async {
+            func iface(_ target: String) -> String {
+                Setup.run("/sbin/route", ["-n", "get", target]).output.split(separator: "\n")
+                    .first { $0.trimmingCharacters(in: .whitespaces).hasPrefix("interface:") }
+                    .map { String($0.split(separator: ":").last ?? "").trimmingCharacters(in: .whitespaces) } ?? "none"
+            }
+            Diag.event("v2ray.notraffic", ["name": name, "attempt": attempt, "blocked": blocked, "allow": allow, "others": others,
+                                           "defaultVia": iface("default"), "serverVia": servers.map { "\($0) via \(iface($0))" }])
+        }
+    }
+
+    /// A server name the Mac could not look up: why. Internet down, the Mac's DNS broken, or the name filtered.
+    private static func lookupTriage(_ name: String, for who: String) {
+        guard name.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]*$", options: .regularExpression) != nil else { return }
+        let ping = Setup.run("/sbin/ping", ["-c", "1", "-t", "2", "1.1.1.1"]).status == 0
+        let publicAnswer = NetTools.query(host: name, server: "1.1.1.1").addresses
+        let verdict = !ping ? "internet down" : publicAnswer.isEmpty ? "name not answered by a public DNS either (filtered or gone)" : "the Mac's DNS is broken"
+        Diag.event("lookup.triage", ["name": who, "host": name, "ping": ping, "publicDNS": publicAnswer, "verdict": verdict,
+                                     "systemDNS": systemDNSServers(), "networkDNS": networkDNSServers()])
     }
 
     // MARK: Kill switch
@@ -2333,7 +3059,25 @@ final class VPNManager: ObservableObject {
 
     /// What stays reachable while blocked: the VPN's server and the Mac's own DNS servers.
     private func killSwitchAddresses(_ s: TunnelSession) -> [String] {
-        Array(Set(s.serverIPs + s.localDNS).filter(Self.isIPAddress)).sorted()
+        // NetBird's servers too: their route is the Mac's own (see netbirdServerIPs), so a block would cut NetBird.
+        // And the gateways of the Forti tunnels beside it: one that dropped with the VPN could not log in again while
+        // blocked ("Connection refused" for 4 min, 2026-12-19 18:10).
+        let forti = live.filter { !$0.connection.isOtherVPN }.flatMap(\.serverIPs)
+        return Array(Set(s.serverIPs + s.localDNS + Self.netbirdServerIPs + forti).filter(Self.isIPAddress)).sorted()
+    }
+
+    /// The address of a Forti connection's gateway, for killSwitchAddresses: the host itself, or looked up in the background.
+    /// shortcut: a gateway name first looked up while a block is already on passes only from the next block on; upgrade
+    /// by renewing the block here if a Forti gateway given by name ever stays out.
+    private func learnFortiGateway(_ c: Connection, in s: TunnelSession) {
+        let host = c.endpoint.host
+        if Self.isIPAddress(host) { s.serverIPs = [host]; return }
+        guard !host.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async { [weak s] in
+            let ips = NetTools.systemResolve(host: host).addresses.filter(Self.isIPAddress)
+            guard !ips.isEmpty else { return }   // blocked or offline: keep what the last lookup found
+            DispatchQueue.main.async { s?.serverIPs = ips }
+        }
     }
 
     /// Blocks the Mac's internet for `s` now, or updates what the block lets through (`tun`: the
@@ -2345,46 +3089,20 @@ final class VPNManager: ObservableObject {
         // Not blocked: a program that was armed stays so, and its exit tries again.
         guard Self.killSwitchHelper(["ks-on"] + args + probeServers) else { s.blockOnExit = armed; return }
         blockArgs = args
+        Diag.event("ks.on", ["name": s.name, "allow": args, "probeServers": probeServers.count, "wasOn": killSwitchActive])
         if !killSwitchActive { Log.shared.write("[\(s.name)] kill switch: the Mac's internet is blocked until the VPN is back") }
         killSwitchActive = true
     }
 
     /// Lifts the block (the tunnel is back, the user disconnected or chose Unblock Internet), and
     /// keeps a program that is stopping from setting it.
-    func releaseKillSwitch() {
+    func releaseKillSwitch(from: String = #fileID, line: Int = #line) {
         for s in live { s.blockOnExit = nil }
         guard killSwitchActive, Self.killSwitchHelper(["ks-off"]) else { return }
+        Diag.event("ks.off", ["from": "\(from):\(line)"])
         killSwitchActive = false
         blockArgs = []
         Log.shared.write("kill switch: the Mac's internet is open again")
-    }
-
-    /// Settings → VPN Settings → apps-only was switched: a V2Ray or Outline tunnel that is up starts again in the other mode.
-    func appsModeChanged() {
-        for s in live where s.connection.isV2Ray && !s.external && s.status.phase == .connected {
-            restart(s, reason: "apps-only mode was switched", why: "Switching mode", level: .info)
-        }
-    }
-
-    /// True while a VPN that carries the chosen apps is up.
-    var appProxyReady: Bool { live.contains { $0.appProxyPort != nil && $0.status.phase == .connected } }
-
-    /// Starts the app at `path` through the VPN's local proxy (Chromium and Electron apps take it as a
-    /// switch; the environment covers programs that read it). An app that is running ignores the switch,
-    /// so it must be closed first. Returns what to tell the user when it cannot.
-    func openThroughVPN(_ path: String) -> String? {
-        guard let port = live.first(where: { $0.appProxyPort != nil && $0.status.phase == .connected })?.appProxyPort else {
-            return "Connect a V2Ray or Outline VPN first."
-        }
-        let url = URL(fileURLWithPath: path)
-        let name = url.deletingPathExtension().lastPathComponent
-        if NSWorkspace.shared.runningApplications.contains(where: { $0.bundleURL?.path == url.path }) {
-            return "\(name) is already open, and an open app cannot be moved onto the VPN. Quit it, then choose this again."
-        }
-        let proxy = "127.0.0.1:\(port)"
-        let r = Setup.run("/usr/bin/open", ["-n", "-a", path, "--env", "ALL_PROXY=socks5h://\(proxy)", "--args", "--proxy-server=socks5://\(proxy)"])
-        Log.shared.write("opened \(name) through the VPN proxy \(proxy)" + (r.status == 0 ? "" : " (failed: \(r.output.trimmed))"), level: r.status == 0 ? .info : .error)
-        return r.status == 0 ? nil : "macOS could not open \(name): \(r.output.trimmed)"
     }
 
     /// Settings → General → Kill switch was switched: off lifts a block; on covers the tunnel that is up.
@@ -2399,9 +3117,25 @@ final class VPNManager: ObservableObject {
     private static func killSwitchHelper(_ args: [String]) -> Bool {
         let r = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath] + args)
         if r.status != 0 {
+            Diag.event("ks.helper.fail", ["args": args, "status": Int(r.status), "output": r.output.trimmed])
             Log.shared.write("kill switch: the helper could not \(args[0] == "ks-on" ? "block" : "unblock") the internet (\(r.status)): \(r.output.trimmed)", level: .error)
         }
         return r.status == 0
+    }
+
+    /// Shadow mode of the slow-VPN switch: logs when a VPN turns slow and when it is fast again; switches nothing.
+    private func noteProbeTime(_ ms: Double, _ s: TunnelSession) {
+        s.probeMs = Array((s.probeMs + [ms]).suffix(Self.slowWindow))
+        guard let slow = Self.isSlow(s.probeMs, wasSlow: s.slowSince != nil), slow != (s.slowSince != nil) else { return }
+        let sorted = s.probeMs.sorted(), median = sorted[sorted.count / 2], over = s.probeMs.filter { $0 > Self.slowOverMs }.count
+        if slow {
+            s.slowSince = Date()
+            Diag.event("slow.shadow", ["name": s.name, "state": "start", "medianMs": median, "over1500": over, "of": s.probeMs.count])
+            Log.shared.write("[\(s.name)] slow: probes \(Int(median)) ms median, \(over) of \(s.probeMs.count) over 1.5 s (would switch VPN; shadow mode, not switching)", level: .debug)
+        } else if let since = s.slowSince {
+            s.slowSince = nil
+            Diag.event("slow.shadow", ["name": s.name, "state": "end", "seconds": Date().timeIntervalSince(since), "medianMs": median, "why": "fast again"])
+        }
     }
 
     // MARK: Sleep and wake
@@ -2412,8 +3146,11 @@ final class VPNManager: ObservableObject {
     private func willSleep() {
         asleep = true
         sleepCount += 1
+        Diag.event("sleep", ["count": sleepCount, "sessions": live.map { "\($0.name):\($0.status.phase)" }, "blocked": killSwitchActive])
+        clearDiagClocks("sleep")   // a miss just before the lid closes is not felt, and nothing ends it after the wake
         watchdogTimer?.invalidate(); watchdogTimer = nil
         wakeTimer?.invalidate(); wakeTimer = nil
+        for s in live { s.recheckTimer?.invalidate(); s.recheckTimer = nil }   // a miss from before the sleep says nothing after it
         for s in live where !s.external && s.process == nil && (s.reconnectTimer != nil || s.waitTimer != nil) {
             // A wait (for a fresh code, for another login) is the same attempt, with its byUser and
             // its one-time-code trial: it resumes as a wait, not as a reconnect.
@@ -2431,7 +3168,10 @@ final class VPNManager: ObservableObject {
     /// as the network monitor reports the network (networkSettled), whichever is first.
     private func didWake() {
         asleep = false
-        for s in live { s.probeFailures = 0 }
+        Diag.event("wake", ["count": sleepCount, "networkUp": networkUp, "sessions": live.map { "\($0.name):\($0.status.phase)" }, "blocked": killSwitchActive])
+        if live.contains(where: { !$0.external && $0.connection.isOtherVPN }) { wokeAt = ProcessInfo.processInfo.systemUptime }
+        MainActor.assumeIsolated { SmartConnect.shared.retrySoon() }
+        for s in live { s.probeFailures = 0; s.firstMissAt = nil }
         // A fresh round: the first probe after the wake is wakeTimer's, never an old tick due now.
         watchdogTimer?.invalidate(); watchdogTimer = nil
         updateWatchdog()
@@ -2451,10 +3191,11 @@ final class VPNManager: ObservableObject {
                 continue
             }
             s.waitingForNetwork = false   // scheduleReconnect waits for it again if there is still none
-            scheduleReconnect(s, attempt: max(s.reconnectAttempt, 1), delay: Self.wakeProbeDelay)
+            // The network already up: only DHCP and DNS to settle, not Wi-Fi to come back (a Forti tunnel waited 8 s, 2026-12-19 13:47).
+            scheduleReconnect(s, attempt: max(s.reconnectAttempt, 1), delay: networkUp ? Self.networkSettleDelay : Self.wakeProbeDelay)
         }
         let connected = live.filter { !$0.external && $0.status.phase == .connected }
-        guard ConnectionStore.shared.watchdog, !connected.isEmpty else { return }
+        guard !connected.isEmpty else { return }
         for s in connected { s.wakeCheck = true }
         Log.shared.write("woke from sleep; checking the tunnels in \(Int(Self.wakeProbeDelay))s")
         wakeTimer?.invalidate()
@@ -2473,7 +3214,7 @@ final class VPNManager: ObservableObject {
         // Interfaces the other tunnels own, so the fallback scan never picks one of theirs.
         let taken = Set(live.filter { $0 !== s }.compactMap { $0.status.network?.interface }.filter { !$0.isEmpty })
         let gateway = s.external ? nil : s.connection.endpoint
-        let companyOnly = !s.external && s.connection.kind == .fortinet && s.connection.companyOnly
+        let companyOnly = !s.external && s.connection.kind == .fortinet
         let name = s.name
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self, weak s] in
             var n = seed
@@ -2510,7 +3251,7 @@ final class VPNManager: ObservableObject {
         }
     }
 
-    /// The company's networks for "Use Forti only for company networks": the private ranges, where
+    /// The company's networks, all that Forti carries: the private ranges, where
     /// internal servers live, and the gateway's DNS servers, so company names still resolve.
     static func companyNetworks(dnsServers: [String]) -> [String] {
         let privateRanges = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
@@ -2632,7 +3373,20 @@ final class VPNManager: ObservableObject {
             }
             if !servers.isEmpty { break }
         }
-        return (servers, search)
+        // A search domain that another DNS server answers is not this tunnel's: macOS puts the Mac's whole search list
+        // (NetBird's netbird.selfhosted) on the first resolver, which can be this one, and its /etc/resolver file then
+        // sent NetBird's peer names to the company's DNS (2026-12-18).
+        func value(_ l: String) -> String { l.split(separator: ":", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? "" }
+        let others = Set(blocks.compactMap { b -> String? in
+            guard let d = b.first(where: { $0.hasPrefix("domain ") }).map(value) else { return nil }
+            let ns = b.filter { $0.hasPrefix("nameserver[") }.map(value)
+            if ns.contains(where: servers.contains) { return nil }
+            // FiveT's own split-DNS file for it (a reconnect finds it still there) does not count.
+            if let file = try? String(contentsOfFile: "/etc/resolver/" + d, encoding: .utf8), file.hasPrefix("# managed by FiveT"),
+               ns.allSatisfy({ file.contains("nameserver " + $0) }) { return nil }
+            return d
+        })
+        return (servers, search.filter { !others.contains($0) })
     }
 
     /// Destinations routed over the interface, normalised to "a.b.c.d/nn" (netstat abbreviates
@@ -2736,7 +3490,7 @@ final class VPNManager: ObservableObject {
         }
     }
 
-    /// "Company networks only": the company's DNS answers only names that lead into its tunnel (SmartDNS).
+    /// The company's DNS answers only names that lead into its tunnel (SmartDNS).
     /// A company DNS answering every name filtered sites (YouTube to the filter page, even with a VPN up) or
     /// sent AI sites to a company proxy; live test 2026-12-04. Applied on every connect: pppd republishes its
     /// DNS when the link comes up again.
@@ -2794,8 +3548,7 @@ final class VPNManager: ObservableObject {
 
     /// At launch with no tunnel: remove resolver files a crashed earlier run may have left,
     /// including those for gateway-pushed domains, which no saved connection lists.
-    /// An OpenVPN full tunnel: its DNS servers answer every name while it is up (helper dns-set makes
-    /// the tunnel the Mac's primary network service, as pppd does for a VPN), so names are not looked
+    /// A full tunnel: its DNS servers answer every name while it is up (TunnelDNS says how), so names are not looked
     /// up by the local network's resolver, which may answer differently (or be filtered).
     private func applyTunnelDNS(for s: TunnelSession, network n: NetworkInfo) {
         let servers = n.dnsServers.filter { $0.range(of: "^[0-9A-Fa-f.:]+$", options: .regularExpression) != nil }
@@ -2805,12 +3558,19 @@ final class VPNManager: ObservableObject {
         }
         let tag = (s.connection.isV2Ray ? "v2ray-" : "ovpn-") + s.connection.id.uuidString.prefix(8).lowercased()
         s.dnsTag = tag
-        let name = s.name
+        let name = s.name, checksItself = s.connection.isV2Ray
         dnsQueue.async {
-            let r = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath, "dns-set", tag, n.interface, n.tunnelIP] + servers)
+            let r = TunnelDNS.shared.set(tag: tag, name: name, interface: n.interface, address: n.tunnelIP, servers: servers)
+            // OpenVPN has no traffic check of its own (checkV2Ray): two names, looked up afresh, say the same.
+            if !checksItself && r.card != nil {
+                DispatchQueue.global(qos: .utility).async {
+                    _ = TunnelDNS.shared.prove(tag, last: true) { Self.lookUp(["cp.cloudflare.com", "www.gstatic.com"]).values.contains { !$0.isEmpty } }
+                }
+            }
             DispatchQueue.main.async {
                 if r.status == 0 {
-                    Log.shared.write("[\(name)] DNS: every name now goes to \(servers.joined(separator: ", ")) through the tunnel")
+                    Log.shared.write("[\(name)] DNS: every name now goes to \(servers.joined(separator: ", ")) through the tunnel"
+                                     + (r.card.map { "; \($0.interface) stays the Mac's main network, so NetBird keeps its links" } ?? ""))
                 } else {
                     Log.shared.write("[\(name)] could not make the tunnel's DNS the Mac's (\(r.status)): \(r.output.trimmed)", level: .error)
                 }
@@ -2823,7 +3583,7 @@ final class VPNManager: ObservableObject {
         s.dnsTag = nil
         let name = s.name
         dnsQueue.async {
-            let r = Setup.run("/usr/bin/sudo", ["-n", Setup.resolverHelperPath, "dns-clear", tag])
+            let r = TunnelDNS.shared.clear(tag: tag)
             DispatchQueue.main.async {
                 Log.shared.write(r.status == 0 ? "[\(name)] DNS: back to the Mac's own"
                                  : "[\(name)] could not restore the Mac's DNS (\(r.status)): \(r.output.trimmed)",
@@ -2978,5 +3738,21 @@ final class AppProxyHold {
         source = nil
         src.cancel()
         queue.sync {}   // the port is closed (the cancel handler ran) before Xray is started
+    }
+}
+
+/// The times (uptime, so sleep is left out) the Mac had no network.
+struct OfflineClock {
+    private var gone: [(from: TimeInterval, to: TimeInterval)] = []   // the last one is open (`to` infinite) while there is none
+
+    mutating func network(up: Bool, at now: TimeInterval) {
+        let open = gone.last?.to == .infinity
+        if up, open { gone[gone.count - 1].to = now }
+        if !up, !open { gone = gone.suffix(99) + [(now, .infinity)] }
+    }
+
+    /// Without the gaps under 1 s: macOS reports many while the Wi-Fi stays connected.
+    func seconds(from: TimeInterval, to: TimeInterval) -> TimeInterval {
+        gone.reduce(0) { $1.to - $1.from < 1 ? $0 : $0 + max(0, min($1.to, to) - max($1.from, from)) }
     }
 }

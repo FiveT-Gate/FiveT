@@ -22,11 +22,11 @@ INSTALL
    open-source Fortinet VPN client it drives), so there is nothing else to install,
    no Homebrew and no Terminal. The helper it installs lets FiveT start and stop
    the VPN without asking for the password every time.
-   (Closed Settings too soon? Click the shield in the menu bar > "Set Up FiveT...".
+   (Closed Settings too soon? Click the FiveT icon in the menu bar > "Set Up FiveT...".
    Clicking a connection before setting up works too: FiveT asks for the password
    first, then connects.)
 
-4. Click the shield > Settings > Forti tab > "+" and enter your VPN:
+4. Click the FiveT icon > Settings > Forti tab > "+" and enter your VPN:
    gateway address, port (usually 10443), realm (if your admin gave one),
    username, password, and the one-time-code mode if you use TOTP.
    (An OpenVPN profile, V2Ray links or an Outline key go on the VPN tab instead:
@@ -34,15 +34,15 @@ INSTALL
 
 USE
 ---
-Click the shield, click the connection name. The icon shows a check mark when
+Click the FiveT icon, click the connection name. The icon turns solid when
 connected. Click the name again to disconnect.
 
-If something fails: shield > Settings > General tab > "Copy Diagnostics" and
+If something fails: FiveT icon > Settings > General tab > "Copy Diagnostics" and
 send the pasted text to whoever gave you the app. It never contains passwords.
 
 UPDATES
 -------
-Click the shield > Settings > General > "Check for Updates". FiveT downloads the
+Click the FiveT icon > Settings > General > "Check for Updates". FiveT downloads the
 new version, replaces itself and restarts. Or download the latest from
 https://github.com/FiveT-Gate/FiveT/releases/latest
 

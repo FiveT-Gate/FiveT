@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Watches the programs FiveT bundles: Xray, OpenVPN, openfortivpn, OpenSSL, LZO and LZ4, and the Iran rules
-(geoip-lite.dat from Chocolate4U/Iran-v2ray-rules, read by Xray).
+(geoip-lite.dat from Chocolate4U/Iran-v2ray-rules, read by Xray) and the ad list (HaGeZi's Multi LIGHT, see adblock.py).
 
   Tools/cores.py check [--json] [--gate]   compare every pinned version with the newest upstream release
   Tools/cores.py bump [core ...]           download the newest release inside each core's line, check it
                                            against the project's own signature or digests, rewrite the pins
-  Tools/cores.py bump --auto               only the "auto" entries (the Iran rules): release.sh runs it first
+  Tools/cores.py bump --auto               only the "auto" entries (the Iran rules, the ad list): release.sh runs it first
   Tools/cores.py rules-check <file>        the sanity check a new Iran rules list must pass (see check_iran_rules)
 
 check exits 0 when everything is current, 10 when an update is available, 3 when a lookup failed. An "auto"
@@ -32,9 +32,9 @@ OPENVPN_KEY_FPR = "F554A3687412CFFEBDEFE0A312F5F7B42F2B01E7"   # the project's s
 
 # line = how many leading version numbers make a release line (2.6.x -> 2); 0 = always follow the newest.
 CORES = {
-    "xray": dict(name="Xray", file="fetch-xray.sh", ver="XRAY_VERSION", sha="XRAY_SHA256", repo="XTLS/Xray-core",
+    "xray": dict(name="Xray", file="fetch-xray.sh", ver="XRAY_VERSION", sha="XRAY_SHA256", repo="patterniha/Xray-core",
                  tag=r"v(\d+\.\d+\.\d+)", line=0, asset="Xray-macos-arm64-v8a.zip",
-                 url="https://github.com/XTLS/Xray-core/releases/download/v{v}/Xray-macos-arm64-v8a.zip"),
+                 url="https://github.com/patterniha/Xray-core/releases/download/v{v}/Xray-macos-arm64-v8a.zip"),
     "openvpn": dict(name="OpenVPN", file="build-openvpn.sh", ver="OVPN_VERSION", sha="OVPN_SHA256", repo="OpenVPN/openvpn",
                     tag=r"v(\d+\.\d+\.\d+)", line=2, asset="openvpn-{v}.tar.gz",
                     url="https://github.com/OpenVPN/openvpn/releases/download/v{v}/openvpn-{v}.tar.gz"),
@@ -52,6 +52,9 @@ CORES = {
     "iranrules": dict(name="Iran rules", file="fetch-xray.sh", ver="GEO_RELEASE", sha="GEO_SHA256",
                       repo="Chocolate4U/Iran-v2ray-rules", tag=r"(\d{12})", line=0, asset="geoip-lite.dat", auto=True,
                       url="https://github.com/Chocolate4U/Iran-v2ray-rules/releases/download/{v}/geoip-lite.dat"),
+    "adlist": dict(name="Ad list", file="fetch-xray.sh", ver="ADS_RELEASE", sha="ADS_SHA256",
+                   repo="hagezi/dns-blocklists", tag=r"(\d+\.\d+\.\d+)", line=0, auto=True,
+                   url="https://raw.githubusercontent.com/hagezi/dns-blocklists/{v}/wildcard/light-onlydomains.txt"),
     "lz4": dict(name="LZ4", file="build-openvpn.sh", ver="LZ4_VERSION", sha="LZ4_SHA256", brew="lz4", line=0,
                 url="https://github.com/lz4/lz4/archive/refs/tags/v{v}.tar.gz"),
 }
@@ -200,6 +203,11 @@ def verify(key, c, v, path, rel):
         must("openssl .sha256 file", m.group(1) if m else None)
         if "openssl .sha256 file" not in agree:
             raise RuntimeError("no .sha256 file in the release")
+    elif key == "adlist":   # a file in the repository, with no digest published: what it says is what is checked
+        p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "Tools", "adblock.py"), "check", path], capture_output=True, text=True)
+        if p.returncode != 0:
+            raise RuntimeError(p.stderr.strip()[:400] or "Tools/adblock.py refused it")
+        agree.append("ad list sanity check")
     elif c.get("auto"):
         if "GitHub digest" not in agree:
             raise RuntimeError("the release has no GitHub sha256 digest for it")
