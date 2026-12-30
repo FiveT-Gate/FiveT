@@ -40,7 +40,7 @@ enum StoreCheck {
                   ? "the file as it was is kept aside, byte for byte" : "no copy kept, nothing to hide") + ", connections.json readable again")
             if !ok { failed += 1 }
         }
-        failed += logSwitches(exe)
+        failed += logSwitches(exe) + directSites(exe)
         print(failed == 0 ? "store: all checks passed" : "store: \(failed) check(s) FAILED")
         return failed == 0 ? 0 : 1
     }
@@ -52,31 +52,55 @@ enum StoreCheck {
         st.armLogSwitches()
         Thread.sleep(forTimeInterval: 0.3)   // its log line goes out on a queue
         let hours = st.verboseLoggingUntil.map { Int(($0.timeIntervalSinceNow / 3600).rounded()) } ?? -1
-        print("switches packets=\(st.verbosePackets) logging=\(st.verboseLogging) hours=\(hours)")
+        print("switches packets=\(st.verbosePackets) logging=\(st.verboseLogging) hours=\(hours) directSites=\(st.serverlessSites)")
         return 0
     }
 
     /// Packet traces whose end time has passed are off after a launch; Detailed log saved on without an end time (a file
     /// from before 1.34.3.3) stays on and gets its full 24 hours.
     private static func logSwitches(_ exe: URL) -> Int {
+        let text = childState(exe, file: #"{"version":3,"verboseLogging":true,"verbosePackets":true,"verbosePacketsUntil":0}"#)
+        let ok = text.contains("switches packets=false logging=true hours=24")
+        print((ok ? "PASS " : "FAIL ") + "troubleshooting switches: packet traces past their hour are off at launch, an old Detailed log gets 24 h"
+              + (ok ? "" : " (got: \(text))"))
+        return ok ? 0 : 1
+    }
+
+    /// Open Some Filtered Sites Directly goes off once for everyone (settings version 4), then the saved choice stays.
+    private static func directSites(_ exe: URL) -> Int {
+        let cases: [(name: String, file: String?, on: Bool)] = [
+            ("a new Mac", nil, false),
+            ("an update from before the switch", #"{"version":2,"connections":[]}"#, false),
+            ("turned on by 1.36.0", #"{"version":3,"serverlessSites":true,"connections":[]}"#, false),
+            ("turned on again after that", #"{"version":4,"serverlessSites":true,"connections":[]}"#, true),
+            ("saved off", #"{"version":4,"serverlessSites":false,"connections":[]}"#, false),
+        ]
+        var failed = 0
+        for c in cases {
+            let text = childState(exe, file: c.file)
+            let ok = text.contains("directSites=\(c.on)")
+            print((ok ? "PASS " : "FAIL ") + "Open Some Filtered Sites Directly, \(c.name): \(c.on ? "on" : "off")" + (ok ? "" : " (got: \(text))"))
+            if !ok { failed += 1 }
+        }
+        return failed
+    }
+
+    /// What `child()` prints when it starts with this settings file (nil: none).
+    private static func childState(_ exe: URL, file: String?) -> String {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fivet-check-store-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        try? Data(#"{"version":3,"verboseLogging":true,"verbosePackets":true,"verbosePacketsUntil":0}"#.utf8)
-            .write(to: dir.appendingPathComponent("connections.json"))
+        if let file { try? Data(file.utf8).write(to: dir.appendingPathComponent("connections.json")) }
         let p = Process(), out = Pipe()
         p.executableURL = exe
         p.arguments = ["--check-store-child"]
         p.environment = ["FIVET_DATA_DIR": dir.path, "FIVET_LOG_DIR": dir.appendingPathComponent("log").path]
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { print("FAIL troubleshooting switches: cannot start the check"); return 1 }
+        guard (try? p.run()) != nil else { return "cannot start the check" }
         let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         p.waitUntilExit()
-        let ok = text.contains("switches packets=false logging=true hours=24")
-        print((ok ? "PASS " : "FAIL ") + "troubleshooting switches: packet traces past their hour are off at launch, an old Detailed log gets 24 h"
-              + (ok ? "" : " (got: \(text.trimmingCharacters(in: .whitespacesAndNewlines)))"))
-        return ok ? 0 : 1
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// The log keeps events when a flood of debug lines arrives, and a debug read still sees the flood.
@@ -89,9 +113,9 @@ enum StoreCheck {
         let saved = off.flatMap { try? JSONEncoder().encode($0) }.map { String(decoding: $0, as: UTF8.self) } ?? "companyOnly"
         check(config.contains("half-internet-routes = 1") && !saved.contains("companyOnly"), "company networks only: always, a switch saved off is forgotten")
         check(ConnectionStore.needsMigration(fileVersion: 1, hasFile: true) && ConnectionStore.needsMigration(fileVersion: nil, hasFile: true)
-              && ConnectionStore.needsMigration(fileVersion: 2, hasFile: true)
-              && !ConnectionStore.needsMigration(fileVersion: 3, hasFile: true) && !ConnectionStore.needsMigration(fileVersion: 1, hasFile: false),
-              "older settings get the one-time changes (v2: kill switch off, Anti Ban for Claude; v3: Open Some Filtered Sites Directly on); a new Mac or a newer file does not")
+              && ConnectionStore.needsMigration(fileVersion: 3, hasFile: true)
+              && !ConnectionStore.needsMigration(fileVersion: 4, hasFile: true) && !ConnectionStore.needsMigration(fileVersion: 1, hasFile: false),
+              "older settings get the one-time changes (v2: kill switch off, Anti Ban for Claude; v4: Open Some Filtered Sites Directly off); a new Mac or a newer file does not")
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fivet-check-log-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let log = Log(directory: dir)

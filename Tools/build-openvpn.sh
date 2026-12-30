@@ -20,8 +20,8 @@ OVPN_URL=https://github.com/OpenVPN/openvpn/releases/download/v$OVPN_VERSION/ope
 LZO_VERSION=2.10
 LZO_SHA256=c0f892943208266f9b6543b3ae308fab6284c5c90e627931446fb49b4221a072
 LZO_URL=https://www.oberhumer.com/opensource/lzo/download/lzo-$LZO_VERSION.tar.gz
-LZ4_VERSION=1.11.1
-LZ4_SHA256=683fed08a844ad012196381e40badf80c0bbe4962959761416d41c9e67d77ec7
+LZ4_VERSION=1.12.0
+LZ4_SHA256=90da509d3f0e5d4c6457ab1046a32c986a8e0785ab899086df1cffbcc2220954
 LZ4_URL=https://github.com/lz4/lz4/archive/refs/tags/v$LZ4_VERSION.tar.gz
 
 # OpenSSL: the static build Tools/build-openfortivpn.sh makes (same version, options and tree).

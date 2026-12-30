@@ -2,6 +2,7 @@
 """The facts of the daily report: how FiveT and its beta process did in the last 24 hours, in plain words. No AI.
 
   python3 Tools/status-panel.py --text     what the 04:00 review reads first, the 06:00 fix run's result included
+  python3 Tools/status-panel.py --up       the VPNs that are up by the log, for Tools/install-beta.sh; exit 1 when it cannot tell
   python3 Tools/status-panel.py --self-check
 
 It replays the last 24 hours of FiveT's logs through the alert rules of Tools/watch-beta.py and groups the result. The
@@ -40,6 +41,7 @@ KINDS = [
     ("NetBird DNS SLOW", "NetBird's name lookups were very slow", False),
     ("SITE DOWN", "A site did not open for 5 minutes", False),
     ("SITE FILTERED", "A site was answered by the filter", False),
+    ("SITE FAKED", "The filter answered in place of a site that FiveT opens directly", False),
     ("SITE SLOW", "A site was slow", False),
     ("slow after wake", "Slow to come back after sleep", False),
     (" was slow ", "A VPN was slow for 2 minutes or more", False),
@@ -47,6 +49,10 @@ KINDS = [
     ("FiveT busy", "FiveT used more power than planned", False),
     ("IMPORT FAILED", "Adding a VPN or subscription did not work", False),
     ("memory high", "FiveT used more memory than planned", False),
+    ("smart DNS held back", "The company proxy's address was held back and the app asked again", False),
+    ("socket removed: NOT BACK", "FiveT's command line and AI assistants were cut off", True),
+    ("another copy: NOT BACK", "FiveT's command line and AI assistants were cut off", True),
+    ("command line socket", "FiveT made its command line socket again", False),
     ("smart DNS could NOT", "Claude or another site was sent to a company proxy", False),
     ("smart DNS fell back", "Name lookups went around NetBird", False),
     ("NO DNS THROUGH THE VPN", "A VPN was connected but its name lookups could not be set", True),
@@ -94,11 +100,12 @@ def happened(events, checks):
     return sorted(groups.values(), key=lambda g: (not g["serious"], -g["last"].timestamp()))
 
 
-def connected(events):
-    """The VPNs that are up at the last event."""
+def connected(events, exact=False):
+    """The VPNs that are up at the last event. `exact`: with the spaces around a name, as `FiveT connect` needs it."""
     up = []
     for e in events:
-        k, n = e["k"], e.get("name", "").strip()
+        k, n = e["k"], e.get("name", "")
+        n = n if exact else n.strip()
         if k == "disconnect.all" or k == "network" and e.get("first"):
             up = []
         elif k == "up" and n not in up:
@@ -106,6 +113,11 @@ def connected(events):
         elif k in ("exit", "disconnect") and n in up:
             up.remove(n)
     return up
+
+
+def tells(events):
+    """Whether these events say anything about which VPNs are up: without one of them "none" would be a guess."""
+    return any(e["k"] in ("up", "exit", "disconnect", "disconnect.all") or e["k"] == "network" and e.get("first") for e in events)
 
 
 def limits(events, checks):
@@ -303,7 +315,8 @@ def self_check():
           {"t": at(11), "k": "outage", "awakeSeconds": 40, "from": "VPN-B", "cause": "x", "how": "y", "to": "VPN-B"},
           {"t": at(11, 30), "k": "ks.on", "name": "VPN-B"}]
     ck = [{"t": at(h, m), "target": "site-a", "ok": h != 10 or m % 2 == 0, "ms": 100, "via": "utun100", "route": "utun100"} for h in (9, 10, 11) for m in range(60)]
-    assert connected(ev) == ["VPN-B"]
+    assert connected(ev) == ["VPN-B"] and connected(ev, exact=True) == [" VPN-B"]
+    assert tells(ev) and not tells([{"t": at(9), "k": "perf"}, {"t": at(9), "k": "network"}]) and not tells([])
     assert "remembered" in happened([{"t": at(9), "k": "smart.first", "name": "VPN-A", "ok": False, "failure": "x"}], [])[0]["words"]
     h = happened(ev, ck)
     assert h[0]["serious"] and "kill switch" in h[0]["words"], h
@@ -341,8 +354,12 @@ def self_check():
 def main():
     if "--self-check" in sys.argv:
         return self_check()
+    if "--up" in sys.argv:
+        events = br.diag_events((dt.date.today() - dt.timedelta(days=DAYS)).isoformat())
+        print("\n".join(connected(events, exact=True)))
+        return 0 if tells(events) else 1
     print(text(gather(dt.datetime.now().astimezone())))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

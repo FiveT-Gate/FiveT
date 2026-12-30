@@ -919,12 +919,16 @@ enum V2RayConfig {
         "208.117.224.0/19", "209.85.128.0/17", "216.58.192.0/19", "216.239.32.0/19",
         "2001:4860::/32", "2404:6800::/32", "2607:f8b0::/32", "2800:3f0::/32", "2a00:1450::/32", "2c0f:fb50::/32",
     ]
-    /// The ways out for `serverlessDomains`: "sl-try" sends the hello whole and, when nothing answers in 2 s, again
-    /// through "sl-split" (the hello in pieces, out of band). The three "sl-no" refuse: `serverlessMix` takes them in turn with the VPN.
+    /// The ways out for `serverlessDomains`, both with the hello in pieces, out of band. "sl-try" goes over the VPN when the site
+    /// has no address, does not connect in 2 s, stays silent for 2 s or hangs up without a word. "sl-split" never does: it is for YouTube,
+    /// whose page and videos must take the same way (S56). Never the whole hello first: some filters answer it with a fake TLS alert,
+    /// and any answer, that one too, ends the fallback (report 45, 2026-12-30).
+    /// The three "sl-no" refuse: `serverlessMix` takes them in turn with the VPN.
     static func serverlessOutbounds() -> [[String: Any]] {
         // ForceIP: in apps-only mode the site comes as a name, which Xray's DNS (through the VPN) answers, never the filtered local one.
         let ip: [String: Any] = ["tcpUserTimeout": 4000, "domainStrategy": "ForceIP"]
-        return [masked("sl-try", splits: false, sockopt: ip.merging(["fallback": noResponseFallback("sl-split")]) { a, _ in a }),
+        let orVPN = noResponseFallback("proxy").merging(["failedDialFallbackDialerProxy": "proxy", "noIPFallbackDialerProxy": "proxy"]) { a, _ in a }
+        return [masked("sl-try", splits: true, sockopt: ip.merging(["tcpHandshakeTimeout": 2000, "fallback": orVPN]) { a, _ in a }),
                 masked("sl-split", splits: true, sockopt: ip)]
             + (1...3).map { ["protocol": "blackhole", "tag": "sl-no\($0)"] }
     }
@@ -944,7 +948,7 @@ enum V2RayConfig {
         return o
     }
 
-    /// When nothing answers a new connection for 2 s, it is dialled again through `via`, its first bytes resent.
+    /// When nothing answers a new connection for 2 s, or it ends before the first byte, it is dialled again through `via`, its first bytes resent.
     static func noResponseFallback(_ via: String) -> [String: Any] {
         ["noResponseFallbackDialerProxy": via, "maxBufferSize": 16384, "waitMs": 2000, "passPrimaryConnAddress": true]
     }
@@ -998,7 +1002,9 @@ enum V2RayConfig {
             ["network": "tcp", "domain": video, "ip": googleNetworks.map { "!" + $0 }, "balancerTag": "sl-near"],
             // The filter always resets a whole hello with this name: split from the start saves the first try.
             ["network": "tcp", "domain": video, "outboundTag": "sl-split"],
-            ["network": "tcp", "domain": serverlessDomains.map { "domain:" + $0 }, "outboundTag": "sl-try"],
+            // HTTPS only: "sl-try" may send the first bytes twice, which a TLS hello survives and a plain POST does not.
+            ["network": "tcp", "port": "443", "domain": ["domain:youtube.com", "domain:youtu.be", "domain:youtube-nocookie.com"], "outboundTag": "sl-split"],
+            ["network": "tcp", "port": "443", "domain": serverlessDomains.map { "domain:" + $0 }, "outboundTag": "sl-try"],
         ]
     }
 

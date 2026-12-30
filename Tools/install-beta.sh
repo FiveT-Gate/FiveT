@@ -10,12 +10,17 @@ cd "$(dirname "$0")/.." || exit 1
 
 # One name a line, kept exactly: a name can hold spaces, also at its start.
 names() { sed -n 's/^connected to \(.*\) since [0-9].*/\1/p'; }
-[ "${1:-}" != --names ] || { "$F" status 2>&1 | names; exit 0; }
+# Without an answer from FiveT (report 42: dead for 15 hours), the list comes from its log; exit 1 when that cannot tell either.
+up() {
+  if S=$("$F" status 2>&1); then printf '%s\n' "$S" | names; return 0; fi
+  echo "FiveT did not answer: the VPNs that were up come from its log" >&2
+  /usr/bin/python3 -I Tools/status-panel.py --up
+}
+[ "${1:-}" != --names ] || { up; exit; }
 
 exec > build/beta-install.log 2>&1
 date
-UP=$("$F" status 2>&1 | names)
-echo "up before: $UP"
+if UP=$(up); then echo "up before: ${UP:-none}"; else UP=""; echo "up before: UNKNOWN, no VPN is brought back by this script"; fi
 rm -f "$OLD"; ditto -c -k --keepParent /Applications/FiveT.app "$OLD"
 ./build.sh --beta && RESULT=DONE || RESULT="BUILD FAILED"
 [ -x "$F" ] || { rm -rf /Applications/FiveT.app; ditto -x -k "$OLD" /Applications; echo "put the old app back"; }

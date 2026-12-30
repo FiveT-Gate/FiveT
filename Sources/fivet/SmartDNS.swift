@@ -245,13 +245,7 @@ final class SmartDNS {
         let group = DispatchGroup()
         group.enter()
         Thread.detachNewThread { [self] in   // not GCD's pool: see `inFlight`
-            for server in normal { if let r = Self.ask(server, query, timeout: Self.normalTimeout, tcp: tcp) { normalReply = r; break } }
-            // The normal DNS can be a company's too: an OpenVPN into the company names the same server.
-            if let r = normalReply, Self.vpnIsPrimary(), Self.isProxyAnswer(name, r) {
-                let found = Self.first(Self.publicDNS, query, timeout: 2, tcp: tcp)
-                normalReply = Self.pastProxy(name, r) { found }
-                if normalReply == r { note("smartdns.proxy.stuck", name, why: Self.stuckReason(found)) } else { note("smartdns.proxy", name) }
-            }
+            normalReply = normalAnswer(name, query, from: normal, tcp: tcp)
             group.leave()
         }
         // A name on NetBird's own list: NetBird's answer as before; the normal DNS's only when NetBird's DNS does not
@@ -266,6 +260,24 @@ final class SmartDNS {
         group.wait()
         record(name, company: normalReply == nil ? nil : false)
         return normalReply
+    }
+
+    /// The normal DNS's reply. That DNS can be a company's too (an OpenVPN into the company names the same server), so a
+    /// company proxy's address for a public service is checked with the public DNS. `vpn` and `ask` are replaced by the checks.
+    func normalAnswer(_ name: String, _ query: Data, from servers: [String], tcp: Bool = false, vpn: () -> Bool = SmartDNS.vpnIsPrimary,
+                      ask: (String, Data, Double, Bool) -> Data? = SmartDNS.ask(_:_:timeout:tcp:)) -> Data? {
+        func first(_ list: [String], _ timeout: Double) -> Data? {
+            for server in list { if let r = ask(server, query, timeout, tcp) { return r } }
+            return nil
+        }
+        guard let r = first(servers, Self.normalTimeout) else { return nil }
+        guard Self.isProxyAnswer(name, r), vpn() else { return r }
+        let found = first(Self.publicDNS, 2)
+        let reply = settle(name, r, normal: servers, publicReply: found)
+        if reply == nil { note("smartdns.proxy.withheld", name) }
+        else if reply == r { note("smartdns.proxy.stuck", name, why: Self.stuckReason(found)) }
+        else { note("smartdns.proxy", name) }
+        return reply
     }
 
     /// Asked through the VPN when the VPN's own DNS answers a public site with a company proxy.
@@ -289,6 +301,23 @@ final class SmartDNS {
         return found.isEmpty || found.contains(where: VPNManager.isPrivateOrLocal) ? reply : r
     }
 
+    private var publicAnsweredFor: [String]?   // the normal DNS servers in use when the public DNS last answered
+    private var silentSince: Date?             // its first missing answer after that
+    static let holdBack = 120.0
+    /// What the app gets instead of a company proxy's address `reply`; nil = "server failure", so it asks again. Report 38:
+    /// the public DNS was silent for some seconds while the VPN's line was bad, and the app kept the proxy's address. When it
+    /// never answered behind these DNS servers, or stays silent for `holdBack` seconds, the network blocks it: the proxy may be
+    /// the only way out, so its address stays.
+    func settle(_ name: String, _ reply: Data, normal: [String], publicReply: Data?, now: Date = Date()) -> Data? {
+        lock.lock()
+        if publicReply != nil { publicAnsweredFor = normal; silentSince = nil }
+        else if silentSince == nil || publicAnsweredFor != normal { silentSince = now }
+        let hold = publicReply == nil && publicAnsweredFor == normal && now.timeIntervalSince(silentSince ?? now) < Self.holdBack
+        lock.unlock()
+        if hold { return nil }
+        return Self.pastProxy(name, reply) { publicReply }
+    }
+
     private static func rcode(_ reply: Data) -> UInt8 { reply.count >= 4 ? reply[reply.startIndex + 3] & 0x0F : 2 }
 
     /// Why the public DNS's reply could not replace a company proxy's address (for the Diag line).
@@ -300,7 +329,7 @@ final class SmartDNS {
 
     private var noted: [String: (names: [String], why: [String: Int], since: Date)] = [:]   // by event, since it was last written
     /// One Diag event of each kind per 5 minutes, with how many names it was about (and the first 5): NetBird's DNS did
-    /// not answer ("smartdns.fallback"), a company proxy's answer was replaced ("smartdns.proxy") or could not be (".stuck").
+    /// not answer ("smartdns.fallback"), a company proxy's answer was replaced ("smartdns.proxy"), held back (".withheld") or could not be (".stuck").
     /// `seconds`: how long ago the first of them was, more than 300 when the Mac slept. `why`: how often each reason, if any.
     private func note(_ event: String, _ name: String, why: String? = nil) {
         lock.lock(); defer { lock.unlock() }

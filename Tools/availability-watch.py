@@ -259,15 +259,38 @@ def write(kind, e, via):
         f.write(json.dumps(e) + "\n")
 
 
+FAKE_ALERT = "alert protocol version"   # curl's words for the TLS alert some filters send in the site's place (report 45)
+
+
+def line_answer(rc, err, tls):
+    """What a whole TLS hello with a filtered site's name gets on this line without FiveT. `tls`: seconds until TLS was up, 0 = never.
+    None: curl could not use the Wi-Fi at all (45), so nothing was measured."""
+    if rc == 45:
+        return None
+    return "fake alert" if FAKE_ALERT in err else "open" if float(tls or 0) > 0 else "silent" if rc == 28 else "closed"
+
+
+def line_check(host, ip):
+    """One such hello straight over the Wi-Fi, to the real address the VPN's DNS gave (headers only, about 5 KB)."""
+    r = subprocess.run(["/usr/bin/curl", "-sSI", "-o", "/dev/null", "-m", "4", "-w", "%{time_appconnect}", "--interface", WIFI,
+                        "--resolve", f"{host}:443:{ip}", f"https://{host}/"], capture_output=True, text=True, errors="replace")
+    return line_answer(r.returncode, r.stderr, r.stdout)
+
+
 def xray_samples(via):
     """The directly opened sites through Xray's own tunnel, whatever route NetBird takes them on, at an even pace: the
-    ordinary checks reach Xray almost only while NetBird is off or a VPN changes. In xray-<day>.jsonl, for the Xray gate only."""
+    ordinary checks reach Xray almost only while NetBird is off or a VPN changes. In xray-<day>.jsonl, for the Xray gate. "line":
+    what the filter does with the first of them, and only that one, when nothing hides its name (line_check), for the review."""
     tunnel = xray_tunnel(route_of(TUN_DNS))
     if not tunnel or not serverless_on():
         return
     urls = [u for u in targets() if is_direct(u.split("/")[2], True)]
+    line, asked = None, False
     for u, name in names(urls).items():
-        write("xray", check(u, name, True, tunnel), via)
+        e = check(u, name, True, tunnel)
+        if e["ip"] and not asked:
+            line, asked = line_check(u.split("/")[2], e["ip"]), True
+        write("xray", {**e, **({"line": line} if line else {})}, via)
 
 
 def run():
@@ -347,6 +370,8 @@ def self_check():
     assert curl_result("000 0.1 ", "* Could not resolve host: a") == ("000", "0.1", "") and curl_result("", "") == ("000", "0", "")
     e = check("https://127.0.0.1:1/")   # curl itself: nothing listens there
     assert (e["ok"], e["why"], e["ip"], e["route"]) == (False, "refused", "127.0.0.1", "lo0") and e["err"].startswith("curl: (7)"), e
+    assert [line_answer(35, "tlsv1 alert protocol version", "0"), line_answer(35, "SSL_ERROR_SYSCALL", "0.000000"), line_answer(28, "", "0"), line_answer(28, "", "0.4"),
+            line_answer(0, "", "0.4"), line_answer(45, "", "")] == ["fake alert", "closed", "silent", "open", "open", None]
     n = names(["https://a.example/", "https://a.example/page", "https://b.example/x/"])
     assert n == {"https://a.example/": "a.example", "https://a.example/page": "a.example/page", "https://b.example/x/": "b.example"}, n
     ev = [{"t": f"2026-12-19T22:{m:02d}:00+03:30", "target": "a.example", "ok": m not in (3, 4), "ms": 5000 if m == 5 else 200,

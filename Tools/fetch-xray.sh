@@ -30,8 +30,8 @@ GEO_URL=https://github.com/Chocolate4U/Iran-v2ray-rules/releases/download/$GEO_R
 # PersianBlocker's Iranian ones (AGPL-3.0), merged and checked by Tools/adblock.py. HaGeZi publishes every day and deletes
 # the release before it, so an old ADS_RELEASE cannot be downloaded again (the copy in build/deps stays);
 # release.sh takes the newest (cores.py bump --auto). PersianBlocker changes a few times a year: pinned by commit.
-ADS_RELEASE=37522026.363.55562
-ADS_SHA256=3aaf9328187a08bbe9a9e27d892b1d971b481b31ae3079de8d0f063cbc9b0e81
+ADS_RELEASE=37522026.364.29640
+ADS_SHA256=e758e92948fdad58cf4c2154a4426f99495a43197f1853c58bea99dabb2eef00
 ADS_URL=https://raw.githubusercontent.com/hagezi/dns-blocklists/$ADS_RELEASE
 PERSIAN_COMMIT=cb87042aeaf3e08d20f14abf0c0b2f2e6a0f554e
 PERSIAN_URL=https://raw.githubusercontent.com/MasterKia/PersianBlocker/$PERSIAN_COMMIT

@@ -23,9 +23,11 @@ import Combine
 enum MCPPaths {
     /// The socket lives inside the 0700 app-support folder and is itself 0600, so only
     /// programs running under this macOS account can reach it.
-    /// `FIVET_SOCKET=/path` overrides it (used to test a second copy of the app side by side).
+    /// `FIVET_SOCKET=/path` overrides it (used to test a second copy of the app side by side). A test copy without it
+    /// keeps its socket in its own data folder, never the installed app's.
     static var socketPath: String {
         if let override = ProcessInfo.processInfo.environment["FIVET_SOCKET"], !override.isEmpty { return override }
+        if ConnectionStore.testCopy, let dir = ProcessInfo.processInfo.environment["FIVET_DATA_DIR"] { return dir + "/mcp.sock" }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("fivet/mcp.sock").path
     }
@@ -213,19 +215,122 @@ final class MCPServer: ObservableObject {
     /// When acceptPending last logged an accept error (the accept queue only).
     private var acceptErrorLogged = Date.distantPast
 
+    /// Which file is at the socket's path. Another copy of FiveT can put its own there (2026-12-27: an old build did, and
+    /// the command line was dead for 15 hours), so the path alone does not say whose it is.
+    private struct FileID: Equatable {
+        let dev: dev_t, ino: ino_t
+        init?(_ path: String) {
+            var st = stat()
+            guard lstat(path, &st) == 0 else { return nil }
+            dev = st.st_dev; ino = st.st_ino
+        }
+    }
+    private var ownFile: FileID?
+    private var ownsPath: Bool { ownFile != nil && FileID(MCPPaths.socketPath) == ownFile }
+    private var started = false
+    /// Tells when a file in the socket's folder is made or removed, so a lost socket costs no timer.
+    private var folderSource: DispatchSourceFileSystemObject?
+    /// The next look when no change in the folder will tell: the socket could not be made, or another copy has the path.
+    private var nextLook: DispatchWorkItem?
+    private var failures = 0
+    private var recheckPending = false
+    /// Only the installed app takes the path from a copy that answers there; every other copy waits until it is free.
+    var isInstalledApp = Bundle.main.bundlePath == "/Applications/FiveT.app"
+    /// When the socket was made again, at most `maxRetakes` an hour: two copies must not take it from each other forever.
+    var retakes: [Date] = []
+    static let maxRetakes = 10
+
     private init() {}
 
     func start() {
-        guard listenFD < 0 else { return }
+        guard !started else { return }
         let path = MCPPaths.socketPath
-        guard var addr = MCPPaths.address(for: path) else {
+        guard MCPPaths.address(for: path) != nil else {
             Log.shared.write("[mcp] cannot listen: socket path is too long (\(path))", level: .error)
             return
         }
+        started = true
+        watchFolder((path as NSString).deletingLastPathComponent)
+        if othersAnswer(path) {
+            Log.shared.write("[mcp] not listening: another FiveT answers on \(path)")
+            look(after: 300)
+        } else if !listen(at: path) {
+            lookAfterFailure()
+        }
+    }
+
+    private func look(after seconds: Double) {
+        nextLook?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.nextLook = nil; self?.recheckSoon() }
+        nextLook = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    /// After 30 s, then twice as long each time, at most an hour.
+    private func lookAfterFailure() {
+        look(after: min(30 * pow(2, Double(failures)), 3600))
+        failures += 1
+    }
+
+    private func othersAnswer(_ path: String) -> Bool {
+        guard !isInstalledApp else { return false }
+        let fd = MCPSocket.connect(to: path)
+        if fd >= 0 { close(fd) }
+        return fd >= 0
+    }
+
+    private func watchFolder(_ folder: String) {
+        folderSource?.cancel()
+        folderSource = nil
+        let fd = open(folder, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .delete, .rename], queue: .main)
+        source.setEventHandler { [weak self] in self?.recheckSoon() }
+        source.setCancelHandler { close(fd) }
+        folderSource = source
+        source.resume()
+    }
+
+    /// Looks again after a second: a copy that starts removes the file first and makes its own right after.
+    private func recheckSoon() {
+        guard started, !recheckPending, !ownsPath else { return }
+        recheckPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in
+            recheckPending = false
+            if started, !ownsPath { retake() }
+        }
+    }
+
+    private func retake() {
+        let path = MCPPaths.socketPath
+        let why = FileID(path) == nil ? "gone" : "other"
+        let wasListening = isListening
+        closeListener()   // the assistants already connected stay: only the way in is new
+        watchFolder((path as NSString).deletingLastPathComponent)   // the folder itself can be a new one
+        if othersAnswer(path) { look(after: 300); return }
+        retakes.removeAll { -$0.timeIntervalSinceNow > 3600 }
+        // A free path is always taken: the limit is for a copy that keeps taking it.
+        guard why == "gone" || retakes.count < Self.maxRetakes else {
+            look(after: 3601)
+            guard wasListening else { return }   // said once, not at every change in the folder
+            Log.shared.write("[mcp] another copy keeps taking \(path): left to it for an hour, no assistant or command line reaches this one", level: .error)
+            Diag.event("mcp.socket", ["why": why, "back": false])
+            return
+        }
+        if why == "other" { retakes.append(Date()) }
+        let back = listen(at: path)
+        if !back { lookAfterFailure() }
+        Log.shared.write("[mcp] the socket was \(why == "gone" ? "removed" : "replaced by another copy's"), \(back ? "listening again" : "could not listen again")")
+        Diag.event("mcp.socket", ["why": why, "back": back])
+    }
+
+    @discardableResult
+    private func listen(at path: String) -> Bool {
+        guard var addr = MCPPaths.address(for: path) else { return false }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             Log.shared.write("[mcp] socket() failed: \(String(cString: strerror(errno)))", level: .error)
-            return
+            return false
         }
         unlink(path)   // a stale file from an earlier crash would make bind() fail
         let len = socklen_t(MemoryLayout<sockaddr_un>.size)
@@ -235,16 +340,20 @@ final class MCPServer: ObservableObject {
         guard bound == 0 else {
             Log.shared.write("[mcp] bind() failed: \(String(cString: strerror(errno)))", level: .error)
             close(fd)
-            return
+            return false
         }
         chmod(path, 0o600)
-        guard listen(fd, 8) == 0 else {
+        ownFile = FileID(path)
+        guard Darwin.listen(fd, 8) == 0 else {
             Log.shared.write("[mcp] listen() failed: \(String(cString: strerror(errno)))", level: .error)
             close(fd)
             unlink(path)
-            return
+            return false
         }
         listenFD = fd
+        failures = 0
+        nextLook?.cancel()
+        nextLook = nil
         lock.lock(); generation += 1; let gen = generation; lock.unlock()
         isListening = true
         Log.shared.write("[mcp] listening on \(path)")
@@ -263,18 +372,29 @@ final class MCPServer: ObservableObject {
         source.setCancelHandler { close(fd) }
         acceptSource = source
         source.resume()
+        return true
     }
 
     func stop() {
-        guard listenFD >= 0 else { return }
+        guard started else { return }
+        started = false
         Log.shared.write("[mcp] stopping")
-        lock.lock()
-        generation += 1
-        let open = Array(clients.keys)
-        lock.unlock()
+        folderSource?.cancel()
+        folderSource = nil
+        nextLook?.cancel()
+        nextLook = nil
+        failures = 0
+        closeListener()
+        lock.lock(); let open = Array(clients.keys); lock.unlock()
         // shutdown() wakes each client thread out of read(); the thread closes its own fd.
         for fd in open { shutdown(fd, SHUT_RDWR) }
-        unlink(MCPPaths.socketPath)
+    }
+
+    /// Stops taking connections, and removes the socket file only when it is this copy's.
+    private func closeListener() {
+        lock.lock(); generation += 1; lock.unlock()
+        if ownsPath { unlink(MCPPaths.socketPath) }
+        ownFile = nil
         acceptSource?.cancel()   // its cancel handler closes the listening socket
         acceptSource = nil
         listenFD = -1

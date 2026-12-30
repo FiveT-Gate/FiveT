@@ -55,8 +55,9 @@ final class ConnectionStore: ObservableObject {
     @Published var antiBanChatGPT: Bool { didSet { persist() } }
     var antiBan: Bool { antiBanClaude || antiBanChatGPT }
     /// The settings file's revision. 2 (1.35): the kill switch went off for everyone and Anti Ban for Claude on, once.
-    /// 3: Open Some Filtered Sites Directly went on for everyone, once (the maintainer's decision, 2026-12-21).
-    static let settingsVersion = 3
+    /// 3 (1.36.0): Open Some Filtered Sites Directly went on for everyone, once. 4: it goes off again for everyone, once,
+    /// and stays off until the user turns it on (the maintainer's decision, 2026-12-30).
+    static let settingsVersion = 4
     /// A settings file written before `settingsVersion` (an empty or missing file is a new Mac: nothing to change).
     /// A copy started with FIVET_DATA_DIR (test copies and the QA lab), never the installed app.
     static var testCopy: Bool {
@@ -122,7 +123,7 @@ final class ConnectionStore: ObservableObject {
     private struct FileFormat: Codable {
         var version: Int = ConnectionStore.settingsVersion
         var showNameInMenuBar: Bool = true
-        var menuBarIcon: MenuBarIcon.Style?   // nil: a file from before the choice, or a style only a newer FiveT has
+        var menuBarIcon: MenuBarIcon.Style?   // nil: a file from before the choice, or a style this FiveT does not have
         var verboseLogging: Bool = false
         var verbosePackets: Bool = false
         var killSwitch: Bool = false
@@ -133,7 +134,7 @@ final class ConnectionStore: ObservableObject {
         var vpnApps: [String] = []
         var smartOff: Set<UUID> = []
         var bypassDomains: [String] = []
-        var serverlessSites: Bool = true
+        var serverlessSites: Bool = false
         var adBlock: Bool = true
         var directProxy: Bool = false
         var directProxyUntil: Date?
@@ -181,7 +182,7 @@ final class ConnectionStore: ObservableObject {
             smartOff = try c.decodeIfPresent(Set<UUID>.self, forKey: .smartOff) ?? []
             bypassIran = try c.decodeIfPresent(Bool.self, forKey: .bypassIran)
             bypassDomains = try c.decodeIfPresent([String].self, forKey: .bypassDomains) ?? []
-            serverlessSites = try c.decodeIfPresent(Bool.self, forKey: .serverlessSites) ?? true
+            serverlessSites = try c.decodeIfPresent(Bool.self, forKey: .serverlessSites) ?? false
             adBlock = try c.decodeIfPresent(Bool.self, forKey: .adBlock) ?? true
             directProxy = try c.decodeIfPresent(Bool.self, forKey: .directProxy) ?? false
             directProxyUntil = try? c.decodeIfPresent(Date.self, forKey: .directProxyUntil)
@@ -262,7 +263,7 @@ final class ConnectionStore: ObservableObject {
         let v2ray = loaded.connections.filter(\.isV2Ray)
         bypassIran = loaded.bypassIran ?? (v2ray.isEmpty || v2ray.contains(where: \.v2rayIranDirect))
         bypassDomains = loaded.bypassDomains
-        serverlessSites = loaded.serverlessSites || (migrate && loaded.version < 3)
+        serverlessSites = loaded.serverlessSites && !(migrate && loaded.version < 4)
         adBlock = loaded.adBlock
         directProxy = loaded.directProxy
         shareNetwork = loaded.shareNetwork
@@ -276,7 +277,7 @@ final class ConnectionStore: ObservableObject {
         isLoading = false
         if seeded || migrate || !repaired.isEmpty || loaded.unreadable > 0 { save() }
         if migrate { Log.shared.write("settings: " + (loaded.version < 2 ? "the Kill Switch is now off and Anti Ban is on for Claude; " : "")
-                                      + "Open Some Filtered Sites Directly is now on (a one-time change in this version)") }
+                                      + "Open Some Filtered Sites Directly is now off (a one-time change in this version)") }
         if data?.isEmpty == false, seeded || loaded.unreadable > 0 {
             Log.shared.write("connections.json could not be read"
                              + (seeded ? "" : " in full (\(loaded.unreadable) connection(s) left out)")
@@ -425,7 +426,7 @@ final class ConnectionStore: ObservableObject {
         catch { throw NSError(domain: "fivet", code: 1, userInfo: [NSLocalizedDescriptionKey: "This is not a FiveT settings file."]) }
         // A backup from before this version gets the same one-time change as a settings file from then.
         if f.version < 2 { f.killSwitch = false; f.antiBanClaude = true; f.antiBanChatGPT = false }
-        if f.version < 3 { f.serverlessSites = true }
+        if f.version < 4 { f.serverlessSites = false }
         var added = 0, replaced = 0
         var list = connections
         for c in f.connections {

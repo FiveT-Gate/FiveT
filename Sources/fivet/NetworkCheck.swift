@@ -427,6 +427,27 @@ enum NetworkCheck {
               && !VPNManager.ipv4("203.0.113.9", isCoveredBy: kept.map { String($0.dropFirst()) })
               && (video.last?.offset ?? .max) < slRules.firstIndex { $0["outboundTag"] as? String == "sl-try" }!,
               "xray config: YouTube videos come only from Google's own servers")
+        // Report 45: a filter that answers a whole hello with a fake TLS alert ends the try there, no second way is asked. So the hello
+        // is split at once, and the VPN takes over when the direct way stays silent, is closed or does not even connect.
+        func stream(_ tag: String) -> [String: Any] {
+            (on["outbounds"] as? [[String: Any]] ?? []).first { $0["tag"] as? String == tag }?["streamSettings"] as? [String: Any] ?? [:]
+        }
+        func sockopt(_ tag: String) -> [String: Any] { stream(tag)["sockopt"] as? [String: Any] ?? [:] }
+        func splits(_ tag: String) -> Bool {
+            ((stream(tag)["finalmask"] as? [String: Any])?["tcp"] as? [[String: Any]] ?? []).contains { $0["type"] as? String == "fragment" }
+        }
+        let next = sockopt("sl-try")["fallback"] as? [String: Any] ?? [:]
+        check(["sl-try", "sl-split"].allSatisfy { sockopt($0)["dialMode"] as? String == "oob.0,0" && splits($0) },
+              "xray config: a directly opened site never shows the filter its name in one piece")
+        check(["noResponseFallbackDialerProxy", "failedDialFallbackDialerProxy", "noIPFallbackDialerProxy"].allSatisfy { next[$0] as? String == "proxy" }
+              && [next["waitMs"], sockopt("sl-try")["tcpHandshakeTimeout"]].allSatisfy { (1...3000).contains($0 as? Int ?? 0) },
+              "xray config: a site that does not open directly goes over the VPN")
+        // Page and videos on two ways: 4 of 18 videos started (S56). And only HTTPS: the fallback may send a plain POST twice.
+        let page = slRules.first { ($0["domain"] as? [String] ?? []).contains("domain:youtube.com") }
+        check(page?["outboundTag"] as? String == "sl-split" && sockopt("sl-split")["fallback"] == nil,
+              "xray config: YouTube's page takes the way of its videos")
+        check(slRules.filter { $0["outboundTag"] as? String == "sl-try" }.allSatisfy { $0["port"] as? String == "443" },
+              "xray config: only HTTPS is sent again over the VPN")
         check(!tags(off, "routing", "outboundTag").contains { $0.hasPrefix("sl-") } && !tags(off, "outbounds", "tag").contains { $0.hasPrefix("sl-") }
               && (off["routing"] as? [String: Any])?["balancers"] == nil
               && !((off["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []).contains { ($0["domain"] as? [String] ?? []).contains("domain:googlevideo.com") },
@@ -518,6 +539,23 @@ enum NetworkCheck {
               "smart dns: a public DNS that fails, refuses or has no address changes nothing")
         check([nil, dnsError(2), dnsError(0), madeUp].map(SmartDNS.stuckReason) == ["no answer", "error 2", "no address", "private address"],
               "smart dns: the log says why a company proxy's address stayed")
+        let smartDNS = SmartDNS()
+        /// What an app gets when the company's DNS names its proxy and the public DNS gives `publicReply`.
+        func settled(_ servers: [String], _ publicReply: Data?) -> Data? {
+            smartDNS.normalAnswer("api.anthropic.com", SmartDNS.aQuery("api.anthropic.com"), from: servers, vpn: { true }) { server, _, _, _ in
+                servers.contains(server) ? viaProxy : publicReply
+            }
+        }
+        check(settled(["10.0.0.1"], nil) == viaProxy, "smart dns: a public DNS that never answered (a network that blocks it) leaves the company proxy's address")
+        check(settled(["10.0.0.1"], real) == real && settled(["10.0.0.1"], nil) == nil, "smart dns: a public DNS silent for a moment gives no company proxy's address, the app asks again")
+        check(settled(["10.0.0.2"], nil) == viaProxy, "smart dns: behind another DNS server it has to answer first")
+        let start = Date(), later = SmartDNS()
+        func after(_ seconds: Double, _ publicReply: Data?) -> Data? {
+            later.settle("api.anthropic.com", viaProxy, normal: ["10.0.0.1"], publicReply: publicReply, now: start.addingTimeInterval(seconds))
+        }
+        check(after(0, real) == real && after(500, nil) == nil && after(619, nil) == nil && after(621, nil) == viaProxy,
+              "smart dns: a public DNS silent for two minutes counts as blocked, the company proxy's address is given again")
+        check(after(700, real) == real && after(701, nil) == nil, "smart dns: once it answers, a new silence starts from zero")
         // Membership: network, host, everything, nothing, and a bad entry that must not hide a good one.
         covered("192.168.22.7", ["192.168.22.0/24"], true)
         covered("192.168.23.7", ["192.168.22.0/24"], false)
@@ -687,6 +725,9 @@ enum NetworkCheck {
                          (lan("default            link#5             UCSg                  en0\n"), "a network without a router address")] {
             check(r.status == 3 && r.input.isEmpty, "helper dns-set-lan: refuses with \(why) (\(r.status))")
         }
+        let twice = lan(wifi + tunnel + "default            192.0.2.1          UGScIg                en0\n")
+        check(twice.status == 0 && twice.output.contains("en0 192.0.2.7 192.0.2.1\n") && twice.input == ok.input.replacingOccurrences(of: " 198.51.100.54", with: ""),
+              "helper dns-set-lan: NetBird's own default route on the same card is not a second network (\(twice.status) \(twice.output.suffix(60)))")
         check(lan(wifi, ["198.51.100.53;id"]).status == 2 && lan(wifi, []).status == 2, "helper dns-set-lan: refuses a bad DNS server, or none")
         let old = helper(["dns-set", "v2ray-0a1b2c3d", "utun100", "198.18.0.1", "198.51.100.53"], stubs: ["/usr/sbin/scutil": nil])
         check(old.status == 0 && old.input.contains("d.add InterfaceName utun100\nd.add Router 198.18.0.1\n"), "helper dns-set: the tunnel as the main network, as before")

@@ -14,7 +14,7 @@ enum MenuBarIcon: CaseIterable {
 
     /// The raw values are saved in connections.json: do not rename them.
     enum Style: String, Codable, CaseIterable, Identifiable {
-        case disguise, cat, ghost, ninja, submarine, dots, bars, cypress
+        case disguise, cat, ghost, ninja, submarine, dots, coffin, cypress
         var id: String { rawValue }
         var title: String {
             switch self {
@@ -24,7 +24,7 @@ enum MenuBarIcon: CaseIterable {
             case .ninja: return "Ninja"
             case .submarine: return "Submarine"
             case .dots: return "Five Dots"
-            case .bars: return "Five Bars"
+            case .coffin: return "Coffin"
             case .cypress: return "Cypress"
             }
         }
@@ -60,7 +60,7 @@ enum MenuBarIcon: CaseIterable {
         case .ninja: ninja()
         case .submarine: submarine()
         case .dots: dots()
-        case .bars: bars()
+        case .coffin: coffin()
         case .cypress: cypress()
         }
     }
@@ -205,23 +205,6 @@ enum MenuBarIcon: CaseIterable {
         }
     }
 
-    /// Five dots that grow into bars, and together the bars make a shield.
-    private func bars() {
-        let shield: [(CGFloat, CGFloat)] = [(3, 10), (2, 14), (1, 17), (2, 14), (3, 10)]
-        func bar(_ i: Int, _ y: (CGFloat, CGFloat)) { Self.bar(CGFloat(i) * 4, y.0, 3, y.1 - y.0, 1.1).fill() }
-        func grown(_ n: Int) { for i in 0..<5 { bar(i, i < n ? shield[i] : (7, 11)) } }
-        switch self {
-        case .off: grown(0)
-        case .half: grown(3)
-        case .almost: grown(4)
-        case .connected: grown(5)
-        case .error:   // the middle bar is a !
-            for i in [0, 1, 3, 4] { bar(i, shield[i]) }
-            bar(2, (1, 11)); bar(2, (13, 16))
-        case .scanning: bar(0, shield[0]); bar(4, shield[4]); Self.glass(9, 7, 2.9, 1.8, 2.3)
-        }
-    }
-
     /// The cypress of the Persepolis reliefs.
     private func cypress() {
         let tree = Self.shape((10, 0.4)) {
@@ -239,6 +222,35 @@ enum MenuBarIcon: CaseIterable {
         case .connected: tree.fill(); Self.erase(leaves)
         case .error: tree.fill(); Self.erase { Self.cross(10, 10, 2, 1.8) }
         case .scanning: tree.fill(); Self.erase { Self.glass(9.3, 9, 2.3, 1.6, 1.9) }
+        }
+    }
+
+    /// The lid slides off a closed coffin, and a skeleton is home.
+    private func coffin() {
+        func box(_ dx: CGFloat = 0) -> NSBezierPath {
+            Self.shape((7 + dx, 0.6)) { $0.to(13 + dx, 0.6); $0.to(16 + dx, 5.4); $0.to(13.4 + dx, 17.4); $0.to(6.6 + dx, 17.4); $0.to(4 + dx, 5.4) }
+        }
+        func lidCross(_ dx: CGFloat = 0) { Self.line((10 + dx, 4), (10 + dx, 12), 1.5); Self.line((7.6 + dx, 6.6), (12.4 + dx, 6.6), 1.5) }
+        func open(_ dx: CGFloat, _ lid: CGFloat) {
+            let b = box(dx), l = box(lid)
+            b.fill()
+            Self.erase { Self.circle(dx + 6.6, 6, 1.2).fill(); Self.circle(dx + 9.8, 6, 1.2).fill() }
+            Self.erase { l.fill(); Self.stroke(l, 1.6) }
+            Self.outline(l, 1.4); lidCross(lid)
+        }
+        switch self {
+        case .off: Self.outline(box(), 1.5); lidCross()
+        case .half: open(-1.6, 2.4)
+        case .almost: open(-3.9, 3.9)
+        case .connected:
+            box().fill(); Self.stroke(box(), 1)
+            Self.erase {   // skull, spine and ribs
+                Self.oval(10, 5.6, 3.6, 3.4).fill(); Self.bar(8.2, 7.6, 3.6, 2.6, 0.6).fill()
+                Self.line((10, 10), (10, 15.6), 1.1); Self.line((7.6, 12), (12.4, 12), 1.1); Self.line((8, 14.2), (12, 14.2), 1.1)
+            }
+            Self.circle(8.6, 5.6, 1).fill(); Self.circle(11.4, 5.6, 1).fill()
+        case .error: box().fill(); Self.erase { Self.cross(10, 8, 2.8, 1.8) }
+        case .scanning: box().fill(); Self.erase { Self.glass(9.2, 6.6, 2.7, 1.6, 2.2) }
         }
     }
 

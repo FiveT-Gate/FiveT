@@ -73,6 +73,11 @@ enum SSOCheck {
             _ = try? conns.restore(from: old)
             check(!conns.killSwitch, "an old backup does not turn the kill switch back on")
         }
+        // The same for Open Some Filtered Sites Directly, which 1.36.0 (version 3) had turned on; a newer backup keeps the choice.
+        for (version, on) in [(4, true), (3, false)] {
+            _ = try? conns.restore(from: Data(#"{"version":\#(version),"serverlessSites":true,"connections":[]}"#.utf8))
+            check(conns.serverlessSites == on, "a version \(version) backup with Open Some Filtered Sites Directly on restores it \(on ? "on" : "off")")
+        }
 
         // Report #15: the countdown ring made SwiftUI lay the whole window out on every frame, half a core for as long as
         // Settings was open, also hidden. Six codes in a form, in a window behind everything and off the screen.

@@ -76,7 +76,9 @@ enum Setup {
     /// v19 lets a V2Ray config use WireGuard, and refuses "script" (Xray's masks can run a Lua file it names).
     /// v20 can make a tunnel's DNS the Mac's without moving the default route off Wi-Fi or Ethernet (`dns-set-lan`): NetBird rebuilt
     /// every link each time a VPN started or ended, and the company's DNS was gone for about 14 s more (report 30, 2026-12-28).
-    static let resolverHelperVersion = "20"
+    /// v21 counts networks for that, not routes: NetBird keeps a second default route of its own on the same card, so v20 saw
+    /// "two networks" exactly when NetBird was connected and never did it (first live start, 2026-12-29).
+    static let resolverHelperVersion = "21"
     /// Written by `ai-on`, removed by `ai-off`: there while Anti Ban blocks (its pf enable token).
     static let antiBanTokenFile = "/var/run/app.fivet.ai.pf"
     /// Written by `ks-on`, removed by `ks-off`: there while the kill switch blocks (its pf enable token).
@@ -427,11 +429,13 @@ enum Setup {
       fi
       if [ "$cmd" = "dns-set-lan" ]; then
         # The card, address and router are looked up here, so nobody can name another router. One network only: with two,
-        # macOS may prefer the other one, and then this would move the default route.
-        lan=$(/usr/sbin/netstat -rn -f inet | /usr/bin/awk '$1 == "default" && $2 ~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ && $4 ~ /^en[0-9]+$/ { n++; l = $4 " " $2 } END { if (n == 1) print l }')
-        iface="${lan% *}"; router="${lan#* }"; ip=""
-        [ -z "$lan" ] || ip=$(/usr/sbin/ipconfig getifaddr "$iface" || true)
-        case "$ip" in ''|*[!0-9.]*) echo "no single Wi-Fi or Ethernet network" >&2; exit 3;; esac
+        # macOS may prefer the other one, and then this would move the default route. The same card and router twice is one
+        # network: NetBird adds a default route of its own there.
+        lan=$(/usr/sbin/netstat -rn -f inet | /usr/bin/awk '$1 == "default" && $2 ~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ && $4 ~ /^en[0-9]+$/ && !seen[$4 " " $2]++ { l = l (l ? ", " : "") $4 " " $2 } END { print l }')
+        case "$lan" in ''|*,*) echo "no single Wi-Fi or Ethernet network: ${lan:-none}" >&2; exit 3;; esac
+        iface="${lan% *}"; router="${lan#* }"
+        ip=$(/usr/sbin/ipconfig getifaddr "$iface" || true)
+        case "$ip" in ''|*[!0-9.]*) echo "no address on $iface" >&2; exit 3;; esac
         shift 2
       else
         iface="${3:-}"; ip="${4:-}"; router="$ip"

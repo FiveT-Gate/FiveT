@@ -388,6 +388,13 @@ def dns_reasons(events):
     return R
 
 
+def socket_lines(events):
+    """Since the beta after 1.35.0.34 (report 42): how often FiveT lost the socket of its command line and assistants."""
+    ev = [e for e in events if e["k"] == "mcp.socket"]
+    lost = [e["t"][:16].replace("T", " ") for e in ev if not e.get("back")]
+    return [f"- command line socket lost and made again: {len(ev) - len(lost)}x" + (f"; NOT made again (target 0): {', '.join(lost)}" if lost else "")] if ev else []
+
+
 def dns_way(events):
     """Since the beta after 1.35.0.33 (report 30): with NetBird connected a VPN's DNS is set without moving the Mac's default
     route, so NetBird keeps its links. Counts the VPN starts that did it, and how long NetBird's DNS stayed silent after the VPN was up."""
@@ -634,6 +641,8 @@ def self_check():
     assert len(nl) == 3 and "0 KB received" in nl[1] and "(one look each): 1" in nl[2] and "6 of 6/6 peers silent" in nl[0] and "2 KB received in 2 looks" in nl[0] and netbird_link([]) == [], nl
     assert dns_counts("smart dns: 3915 names, 80 from a company DNS, 3814 from the normal DNS (198.18.0.1), 21 unanswered; unanswered: a.example")["unanswered"] == 21
     assert dns_counts("smart dns: 5 names, 1 from a company DNS, 3 from the normal DNS, 1 unanswered")["names"] == 5 and dns_counts("smart dns could not start") == {}
+    so = [{"k": "mcp.socket", "t": "2026-12-28T10:00:00", "back": b} for b in (True, True, False)]
+    assert socket_lines(so) == ["- command line socket lost and made again: 2x; NOT made again (target 0): 2026-12-28 10:00"] and not socket_lines([])
     dr = dns_reasons([{"k": "smartdns.proxy.stuck", "why": {"no answer": 2}}, {"k": "smartdns.proxy.stuck"}, {"k": "netbird.dns.late", "ms": 3400}, {"k": "netbird.dns.late", "ms": 40}, {"k": "netbird.dns.late", "ms": -1}])
     assert "no answer 2x" in dr[0] and "1 slow (slowest 3400 ms), 1 back at once, 1 no answer to one packet" in dr[1] and dns_reasons([]) == [], dr
     dw = dns_way([{"k": "dns.primary", "way": "network"}, {"k": "dns.primary", "way": "network"}, {"k": "dns.primary", "way": "tunnel", "why": "helper: old (2)", "ok": True},
@@ -797,6 +806,10 @@ def self_check():
     assert youtube_split([yt("utun101"), yt("utun100"), yt("utun101", False)]) == (1, 2)
     assert any("page went through NetBird" in l and "1 of 2" in l for l in availability([yt("utun101"), yt("utun100")]))
     assert not any("page went through NetBird" in l for l in availability([yt("utun100"), yt("utun101", False)]))
+    smp = lambda line, err="": {**yt("utun100"), "line": line, "ok": not err, **({"why": "tls", "err": err} if err else {})}
+    fl = fake_alert_lines([smp("fake alert"), smp("fake alert", "tlsv1 alert protocol version"), smp("silent"), yt("utun100")])
+    assert len(fl) == 5 and fl[3].startswith("- LOW ") and "1 of 2 opened" in fl[3] and fl[4].startswith("- ok ") and fake_alert_lines([yt("utun100")]) == []
+    assert fake_alert_lines([smp("silent", "timed out")])[-1].startswith("- LOW ")   # nothing opened is never "ok"
     vid = lambda ok, near="refused": {**yt("utun100"), "target": "youtube video", "ok": ok, "near": near, **({} if ok else {"why": "refused"})}
     assert "answers in 2 of 2" in youtube_servers([vid(True), vid(True, "answered")]) and "over the VPN in 1 and not even there in 1" in youtube_servers([vid(True), vid(True, "over the VPN"), vid(True, "answered")])
     assert youtube_servers([vid(True), vid(False)]).startswith("- LOW  YouTube named no server that answered in 1 of 2")
@@ -1154,6 +1167,22 @@ def youtube_servers(checks):
             + f"; the near server, when not Google's own, answered over the VPN in {vpn} and not even there in {near}")
 
 
+def fake_alert_lines(samples):
+    """Report 45: do the directly opened sites open on a line whose filter answers a whole hello with a fake TLS alert? "line" of
+    availability-watch.py's xray_samples, since 2026-12-30: asked with the first site only, others may get another answer."""
+    out = []
+    for line in ("fake alert", "silent", "closed", "open"):
+        part = [c for c in samples if c.get("line") == line]
+        if part:
+            faked = sum("alert protocol version" in c.get("err", "") for c in part)
+            sites = ", ".join(f"{r['target']} {r['pct']:.0f}%" for r in avail_module().summary(part))
+            opened = sum(bool(c["ok"]) for c in part)
+            low = faked or 100 * opened / len(part) < AVAIL_MIN
+            out.append(f"- {'LOW ' if low else 'ok  '} while the line answered a whole hello with \"{line}\" (one site asked): {opened} of {len(part)} opened, "
+                       f"a \"protocol version\" alert reached the app {faked}x (target 0, report 45): {sites}")
+    return ["", "## Directly opened sites by what the filter does (report only)", ""] + out if out else []
+
+
 def availability(checks):
     """Report lines for Tools/availability-watch.py's checks of real sites (report only: a company server that is down
     must not fail a FiveT release). Target: each site answers AVAIL_MIN % of the checks."""
@@ -1413,16 +1442,19 @@ def main():
     R += ["", "## Settings window and imports", ""] + extra if extra else []
     R += ["", "## Smart DNS", ""] + ([f"- {k}: {v}" for k, v in dns.items()] or ["- no smart DNS activity"])
     if dns["names"]:   # report 44: some lookups through the VPN's DNS had no answer
-        R.append(f"- share unanswered: {100 * dns['unanswered'] / dns['names']:.2f}% (0.5% on 2026-12-28, before the lookups got ports of their own)")
+        held = sum(int(e.get("count", 0)) for e in D if e["k"] == "smartdns.proxy.withheld")
+        R.append(f"- share unanswered: {100 * dns['unanswered'] / dns['names']:.2f}% (0.5% on 2026-12-28, before the lookups got ports of their own)"
+                 + (f"; {held} of these names were held back (report 38), not lost" if held else ""))
     fb = [e for e in D if e["k"] == "smartdns.fallback"]
     if fb:
         top = collections.Counter(n for e in fb for n in e.get("names") or []).most_common(5)
         R.append(f"- NetBird DNS silent, normal DNS used: {sum(int(e.get('count', 0)) for e in fb)} names in {len(fb)} reports; top: "
                  + " ".join(n for n, _ in top))
-    R += netbird_link(D) + dns_reasons(D) + dns_way(D)
+    R += netbird_link(D) + dns_reasons(D) + dns_way(D) + socket_lines(D)
     early = early_probe(D)
     R += ["", "## Silent VPNs", ""] + early if early else []
-    for kind, words in (("smartdns.proxy", "company proxy's address replaced by the real one"), ("smartdns.proxy.stuck", "company proxy's address kept, nothing better (target 0)")):
+    for kind, words in (("smartdns.proxy", "company proxy's address replaced by the real one"), ("smartdns.proxy.stuck", "company proxy's address kept, nothing better (target 0)"),
+                        ("smartdns.proxy.withheld", "company proxy's address held back, the public DNS was silent: the app asks again (target 0; up to 1.35.0.34 these counted as kept)")):
         ev = [e for e in D if e["k"] == kind]
         if ev:
             R.append(f"- {words}: {sum(int(e.get('count', 0)) for e in ev)} names; " + " ".join(sorted({n for e in ev for n in e.get("names") or []})[:10]))
@@ -1445,6 +1477,7 @@ def main():
     rows = per_version(L, D, screens, checks)
     R += per_version_lines(rows)
     R += per_xray_lines(per_xray(L, D, avail_module().load(since, kind="xray")))
+    R += fake_alert_lines(avail_module().load(since, kind="xray"))
     out = os.path.join("build", "beta-review")
     os.makedirs(out, exist_ok=True)
     path = os.path.join(out, dt.date.today().isoformat() + ".md")

@@ -135,6 +135,11 @@ class Watch:
             why = ", ".join(f"{r} {n}x" for r, n in (e.get("why") or {}).items())   # since the beta after 1.35.0.31 (report 38)
             return (f"{t} smart DNS could NOT get past the company proxy for {e.get('count')} names ({', '.join(e.get('names') or [])}...)"
                     + (f": the public DNS gave {why}" if why else ""))
+        if k == "smartdns.proxy.withheld":   # report 38, since the beta after 1.35.0.34
+            return f"{t} smart DNS held back the company proxy for {e.get('count')} names ({', '.join(e.get('names') or [])}...): the public DNS was silent, the app asks again"
+        if k == "mcp.socket":   # report 42, since the beta after 1.35.0.34
+            how = "removed" if e.get("why") == "gone" else "taken by another copy"
+            return f"{t} command line socket {how}: " + ("FiveT listens again" if e.get("back") else "NOT BACK, assistants and the command line are cut off")
         if k == "netbird.dns.late":   # since the beta after 1.35.0.31 (report 30); no answer at all is told by dns_overdue
             return f"{t} NetBird DNS SLOW, not silent: it answered after {e['ms'] / 1000:.1f} s" if int(e.get("ms", -1)) >= 5000 else None
         if k == "dns.flush" and not e.get("ok"):
@@ -289,6 +294,9 @@ class Watch:
             if e.get("why") == "filtered" and not s["filtered"]:
                 s["filtered"] = True
                 out.append(f"{t} SITE FILTERED {lab}: its name gave the filter's address {e.get('ip')} (via {r or e.get('via')})")
+            if e.get("direct") and family(r) == "utun" and "alert protocol version" in e.get("err", "") and s.get("faked") != e["t"][:13]:
+                s["faked"] = e["t"][:13]   # once an hour: such a line fails and opens by turns
+                out.append(f"{t} SITE FAKED {lab}: the filter answered in its place (report 45; route {r})")
             if s["fails"] == DOWN_AFTER:
                 out.append(f"{t} SITE DOWN {lab} since {s['since']}: {e.get('why') or ''} {e.get('err', '')[:80]} (route {r}, default {e.get('via')})")
         else:
@@ -375,6 +383,11 @@ def self_check():
     assert "SITE SLOW y [direct]" in "".join(w.avail({**d(True), "ms": 6000}) or "" for _ in range(SLOW_AFTER))
     assert "SITE DOWN y [direct]" in "".join(w.avail(d(False)) or "" for _ in range(DOWN_AFTER))
     assert "site back y [direct]" in (w.avail(d(True)) or "")
+    fake = {**d(False), "why": "tls", "err": "curl: (35) tlsv1 alert protocol version"}
+    assert "SITE FAKED y [direct]" in (w.avail(fake) or "") and w.avail(fake) is None
+    assert w.avail(d(True)) is None and w.avail(fake) is None   # opens and fails by turns: told once an hour
+    later = {**fake, "t": fake["t"][:11] + "23" + fake["t"][13:]}
+    assert not any("SITE FAKED" in (w.avail(x) or "") for x in ({**later, "direct": False}, {**later, "route": "en0"})) and "SITE FAKED" in (w.avail(later) or "")
     vid = {**d(False), "target": "youtube video", "near": "refused", "why": "refused"}
     assert "CANNOT PLAY" in (w.avail(vid) or "") and w.avail({**vid, "ok": True}) is None
     w.diag({"k": "v2ray.launch", "t": "2026-12-20T05:00:00", "name": "W", "type": "WireGuard"})
@@ -464,6 +477,9 @@ def self_check():
     assert "company proxy for 3 names (a.example, b.example...)" in (w.diag({**fb(3), "k": "smartdns.proxy.stuck"}) or "")
     assert (w.diag({**fb(3), "k": "smartdns.proxy.stuck", "why": {"no answer": 2, "error 2": 1}}) or "").endswith("the public DNS gave no answer 2x, error 2 1x")
     assert w.diag({**fb(30), "k": "smartdns.proxy"}) is None
+    assert "held back the company proxy for 3 names" in (w.diag({**fb(3), "k": "smartdns.proxy.withheld"}) or "")
+    ms = lambda why, back: w.diag({"k": "mcp.socket", "t": ts, "why": why, "back": back}) or ""
+    assert ms("other", True).endswith("taken by another copy: FiveT listens again") and "removed: NOT BACK" in ms("gone", False)
     late = lambda ms: w.diag({"k": "netbird.dns.late", "t": ts, "ms": ms})
     assert "SLOW, not silent: it answered after 6.2 s" in (late(6200) or "") and late(2300) is None and late(-1) is None
     assert w.diag({"k": "dns.flush", "t": ts, "name": "A", "ok": True}) is None

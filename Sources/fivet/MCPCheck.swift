@@ -11,6 +11,7 @@ enum MCPCheck {
         """#
 
     static func run() -> Never {
+        unsetenv("FIVET_SOCKET")
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fivet-check-mcp-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try? Data(store.utf8).write(to: dir.appendingPathComponent("connections.json"))
@@ -18,7 +19,7 @@ enum MCPCheck {
         setenv("FIVET_LOG_DIR", dir.appendingPathComponent("log").path, 1)
         guard ConnectionStore.shared.directory.path == dir.path else { print("FAIL: not in the throwaway folder, stopped"); exit(2) }
         Thread.detachNewThread {   // the server hops onto the main thread, which has to be free
-            let failed = checks()
+            let failed = checks() + socketChecks(dir.path)
             try? FileManager.default.removeItem(at: dir)
             print(failed == 0 ? "mcp: all checks passed" : "mcp: \(failed) check(s) FAILED")
             exit(failed == 0 ? 0 : 1)
@@ -131,6 +132,88 @@ enum MCPCheck {
         for (key, on) in lowers { check(MCPTools.whatItLowers(key, on) != nil && MCPTools.whatItLowers(key, !on) == nil, "\(key) \(on ? "on" : "off") asks the user, \(on ? "off" : "on") does not") }
         MCPTools.onMain { ConnectionStore.shared.verbosePackets = true }
         check(MCPTools.onMain { MCPTools.whatItLowers("detailed_log", true) } != nil, "detailed_log on asks the user when packet traces are on (the log then names the sites)")
+        return failed
+    }
+
+    /// Report 42: an old build started next to FiveT took its socket, and FiveT never took it back.
+    private static func socketChecks(_ dataDir: String) -> Int {
+        var failed = 0
+        func check(_ ok: Bool, _ what: String) { print((ok ? "PASS " : "FAIL ") + what); if !ok { failed += 1 } }
+        check(MCPPaths.socketPath == dataDir + "/mcp.sock", "a copy with its own data folder keeps its socket there")
+        let folder = "/tmp/fivet-mcp-\(getpid())", path = folder + "/s"   // a socket path has room for 104 bytes only
+        guard mkdir(folder, 0o700) == 0 else { print("FAIL: no socket folder"); return failed + 1 }
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        setenv("FIVET_SOCKET", path, 1)
+        guard MCPPaths.socketPath == path else { print("FAIL: not the throwaway socket, stopped"); return failed + 1 }
+        let server = MCPServer.shared
+        func file() -> ino_t { var st = stat(); return lstat(path, &st) == 0 ? st.st_ino : 0 }
+        /// Whether FiveT itself answers at the path (the copies below accept and stay silent).
+        func answers() -> Bool {
+            let fd = MCPSocket.connect(to: path)
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            var wait = timeval(tv_sec: 0, tv_usec: 500_000)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+            LineWriter(fd: fd).send(["jsonrpc": "2.0", "id": 1, "method": "ping"])
+            var reader = LineReader(fd: fd)
+            return reader.nextLine() != nil
+        }
+        func within(_ seconds: Double, _ ok: () -> Bool) -> Bool {
+            let end = Date().addingTimeInterval(seconds)
+            while Date() < end { if ok() { return true }; Thread.sleep(forTimeInterval: 0.1) }
+            return ok()
+        }
+        /// What an old build does when it starts: removes the file, whoever's it is, and makes its own.
+        func otherCopy() -> Int32 {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard var addr = MCPPaths.address(for: path) else { return -1 }
+            unlink(path)
+            let bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+            }
+            return bound == 0 && listen(fd, 8) == 0 ? fd : -1
+        }
+
+        MCPTools.onMain { server.isInstalledApp = true; server.start() }
+        check(answers(), "socket: FiveT answers")
+        let early = MCPSocket.connect(to: path)
+        var other = otherCopy()
+        check(other >= 0 && !answers(), "socket: another copy took it")
+        check(within(4, answers), "socket: taken back from another copy")
+        LineWriter(fd: early).send(["jsonrpc": "2.0", "id": 1, "method": "ping"])
+        var wait = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(early, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+        var reader = LineReader(fd: early)
+        check(reader.nextLine() != nil, "socket: an assistant connected before that is still served")
+        close(early)
+        unlink(path); close(other)   // an old build quits
+        check(within(4, answers), "socket: made again after another copy removed it")
+
+        MCPTools.onMain { server.retakes = Array(repeating: Date(), count: MCPServer.maxRetakes) }
+        other = otherCopy()
+        let theirs = file()
+        Thread.sleep(forTimeInterval: 2.5)
+        check(file() == theirs && !MCPTools.onMain { server.isListening }, "socket: left to the other copy after \(MCPServer.maxRetakes) times in an hour, and FiveT says so")
+        close(other); unlink(path)
+        check(within(4, answers), "socket: after that limit too, a free path is taken")
+        // The folder is replaced by a new one: the old watcher does not see what happens there.
+        rename(folder, folder + ".old"); usleep(200_000); mkdir(folder, 0o700)
+        check(within(4, answers), "socket: made again in a new folder")
+        try? FileManager.default.removeItem(atPath: folder + ".old")
+        unlink(path)
+        check(within(4, answers), "socket: and that new folder is watched")
+        other = otherCopy()
+        let theirs2 = file()
+        MCPTools.onMain { server.stop() }
+        check(file() == theirs2, "socket: stopping leaves another copy's file alone")
+
+        MCPTools.onMain { server.retakes = []; server.isInstalledApp = false; server.start() }
+        Thread.sleep(forTimeInterval: 1.5)
+        check(file() == theirs2 && !MCPTools.onMain { server.isListening }, "socket: a copy that is not the installed app leaves it to the one that answers")
+        close(other); unlink(path)
+        check(within(4, answers), "socket: and takes it when that one is gone")
+        MCPTools.onMain { server.stop() }
+        check(file() == 0, "socket: stopping removes FiveT's own file")
         return failed
     }
 }

@@ -5,7 +5,7 @@ This is the technical guide to the Mac app. FiveT also has a Windows app, docume
 
 Click the FiveT icon in the menu bar, click a connection name, and you are connected.
 Click it again to disconnect. The icon shows the state (this is the Disguise; Settings → **General** → **Menu Bar Icon**
-has seven more: Guard Cat, Ghost, Ninja, Submarine, Five Dots, Five Bars and Cypress, each with the same six states):
+has seven more: Guard Cat, Ghost, Ninja, Submarine, Five Dots, Coffin and Cypress, each with the same six states):
 
 | Icon | Meaning |
 |------|---------|
@@ -250,8 +250,9 @@ plug-ins and without the management interface**, licenses in `Contents/Resources
 - **DNS next to NetBird** (`TunnelDNS.swift`; V2Ray, Outline, WireGuard and OpenVPN): `dns-set` also moves the default
   route from Wi-Fi to the tunnel. NetBird ties its connections to the card of that route and rebuilds them all when it
   moves, about 14 s without the company's DNS at each start and end of a VPN. So while NetBird is connected the helper
-  (v20, `dns-set-lan`) names the Wi-Fi or Ethernet card and its router in FiveT's service instead: only the DNS changes,
-  and the tunnel's own more exact routes carry the traffic, as with `wg-quick`. NetBird's own traffic then goes straight
+  (`dns-set-lan`) names the Wi-Fi or Ethernet card and its router in FiveT's service instead: only the DNS changes,
+  and the tunnel's own more exact routes carry the traffic, as with `wg-quick`. NetBird keeps a second default route on
+  that card; helper v21 counts it as the same network (v20 did not, and so never used this way). NetBird's own traffic then goes straight
   over the line, not through the VPN. FiveT uses `dns-set` by itself when the VPN's DNS server has a public address (a name
   sent around the VPN would get an answer too, so nobody would notice), with two networks at once, when macOS does not take
   the service, when the network goes away, and when the first check on a network fails and passes with `dns-set`.
