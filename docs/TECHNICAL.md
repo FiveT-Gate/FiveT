@@ -5,7 +5,7 @@ This is the technical guide to the Mac app. FiveT also has a Windows app, docume
 
 Click the FiveT icon in the menu bar, click a connection name, and you are connected.
 Click it again to disconnect. The icon shows the state (this is the Disguise; Settings → **General** → **Menu Bar Icon**
-has seven more: Guard Cat, Ghost, Ninja, Submarine, Five Dots, Coffin and Cypress, each with the same six states):
+has seven more: Guard Cat, Ghost, Ninja, Submarine, Five Dots, Coffin and Spout, each with the same six states):
 
 | Icon | Meaning |
 |------|---------|
@@ -383,6 +383,10 @@ FiveT icon → **Settings** → **General** → **MCP** (a section that folds ou
 | `resolve` | `{host}` — answer from the tunnel's DNS servers *and* from the system resolver |
 | `check_reachability` | `{host, port=443}` — DNS both ways, route check, TCP connect, plain-language diagnosis |
 | `fetch_direct` | `{url, timeout_seconds=15}` — one HTTP(S) request over Wi-Fi/Ethernet around the VPN (curl `--interface`); status, remote IP, timings, headers; the VPN and the rest of the Mac are untouched |
+| `list_servers` | `{connection}` — the servers of a V2Ray or Outline connection (a subscription has many): a stable `id`, the name, the last test result, the side line open through it; never an address, link or key. See [Side lines](#side-lines) |
+| `open_side_lines` | `{connection, count=1 or server_ids[], exclude[], minutes=60}` — up to 10 local proxies at once, each through another server, next to the VPN that is up |
+| `list_side_lines` | the open lines: proxy address, server, closing time, and whether each one still loads a page |
+| `close_side_lines` | `{lines[]}` closes those lines; without `lines` all of them |
 | `smart_connect` | `{goal, sites[], connect=true, timeout_seconds=180}` — tests every VPN switched on in Smart Connect for a goal (call, gaming, video, streaming, download, upload, chatbot, dev, work, social, general, or the user's words; extra `sites` must open), connects the best, or only ranks with `connect:false`; each goal has its own tests (real site fetches judged by status, a Cloudflare challenge counts as open; exit country; round trip, jitter and loss on one kept connection; bufferbloat under a download; worst of 3 downloads; multi-stream download/upload), listed in `methods` of the reply; returns outcome, best, methods, ranking |
 | `get_data_usage` | `{days=7}` — megabytes each VPN carried, by day; totals only, no sites (not for apps-only VPNs, Windscribe, Express, NetBird) |
 | `get_settings` | the switches: `kill_switch`, `anti_ban_claude`, `anti_ban_chatgpt`, `block_ads_and_trackers`, `bypass_iranian_websites`, `bypass_domains`, `open_filtered_sites_directly`, `detailed_log`, `direct_proxy`, `show_name_in_menu_bar`; `smart_connect_vpns` (each VPN: takes part or not); `failover`, `auto_reconnect` and `watchdog` (always on); `share_vpn` (to read only); the network the Mac is on and its rules |
@@ -403,6 +407,21 @@ How it works: FiveT.app listens on a Unix socket, `~/Library/Application Support
 (mode 0600, so only your own account can use it). `FiveT --mcp` is a small bridge that the assistant
 launches; it forwards stdin/stdout to that socket and starts FiveT.app first if it is not running. The server speaks
 protocol versions 2024-11-05 to 2025-11-25 (with `initialize`) and 2026-07-28 (without it, `server/discover`).
+
+### Side lines
+
+A side line is a local HTTP and SOCKS5 proxy on `127.0.0.1` for a script: what is sent to it leaves through one server of a V2Ray
+or Outline connection, and nothing else on the Mac does. Each line is its own Xray, run as you and bound to the Wi-Fi or Ethernet card
+in use when it was opened, so the VPN that is up, routes, DNS, Forti connections and NetBird stay as they are. Code: `SideLines.swift`.
+
+- **No question is asked and the proxy has no login**: any program of this Mac can use an open line while it is open.
+- **A line opens only after it loaded a web page** (45 s at most). A server that fails is listed under `failed`, and with `count` the next one is tried.
+- **A line ends** at its time limit (24 hours at most), by `close_side_lines`, when its Xray dies, and when FiveT quits, updates or
+  crashes: a small watcher process per line ends its Xray when FiveT is gone. While lines are open FiveT does not update itself.
+- **The kill switch wins.** Opening is refused while it blocks the internet, and open lines are paused (SIGSTOP) until the block ends.
+- **Another network card ends the use of a line**: after a move from Wi-Fi to Ethernet, `answers` is false; close it and open a new one.
+- Smart Connect, failover and server repair do not see side lines. Their data is not in `get_data_usage`.
+- Log: one line for each open, close and pause; Diag events `line.open`, `line.close` and `line.pause` carry server names, never addresses.
 
 ## Command line
 

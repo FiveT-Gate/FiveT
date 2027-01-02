@@ -104,7 +104,7 @@ final class SmartConnect: ObservableObject {
     private var changed = false
     /// The kill switch was already blocking the internet when this run began: it still does when the run finds nothing.
     private var blockedAtStart = false
-    /// The side Xrays of the background checks that run now (Smart Connect's, and a subscription's Quality tests).
+    /// The side Xrays that run now (Smart Connect's checks, a subscription's Quality tests, SideLines).
     private var probing: Set<Process> = []
 
     /// FiveT quits: a side Xray must not be left running behind it.
@@ -877,7 +877,7 @@ final class SmartConnect: ObservableObject {
     }
 
     /// A side Xray: a local SOCKS proxy to one V2Ray or Outline server, over the Wi-Fi or Ethernet.
-    private final class Side: @unchecked Sendable {
+    final class Side: @unchecked Sendable {
         let process: Process
         let port: Int
         init(process: Process, port: Int) { self.process = process; self.port = port }
@@ -929,9 +929,10 @@ final class SmartConnect: ObservableObject {
         return fixed
     }
 
-    private func startSide(_ c: Connection, fingerprint: String? = nil) async -> (side: Side?, failure: String?) {
+    /// `interface`: the card, when the caller has to be sure of it (SideLines: without one the line would leave through the VPN).
+    func startSide(_ c: Connection, fingerprint: String? = nil, interface: String? = nil) async -> (side: Side?, failure: String?) {
         let port = V2RayConfig.freePort()
-        guard let config = try? V2RayConfig.forProbe(c, port: port, interface: Self.probeInterface(), serverIPs: probeIPs,
+        guard let config = try? V2RayConfig.forProbe(c, port: port, interface: interface ?? Self.probeInterface(), serverIPs: probeIPs,
                                                       fingerprint: fingerprint ?? ServerRepair.fingerprint(for: c)) else {
             return (nil, "Its server settings are missing")
         }
@@ -961,7 +962,7 @@ final class SmartConnect: ObservableObject {
         return (Side(process: p, port: port), nil)
     }
 
-    private func stopSide(_ side: Side) { side.process.terminate(); probing.remove(side.process) }
+    func stopSide(_ side: Side) { side.process.terminate(); probing.remove(side.process) }
 
     /// A V2Ray or Outline server measured through a side Xray (a local proxy only), the thorough way. Also the
     /// Quality test of a subscription's servers in Settings.

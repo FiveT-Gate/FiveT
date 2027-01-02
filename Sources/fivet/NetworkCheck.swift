@@ -186,6 +186,13 @@ enum NetworkCheck {
         check(chain.origin == spare && chain.retries(live) == 0 && chain.deadStarts(at: 901, except: live).isEmpty, "failover: the next drop starts from nothing")
         check(VPNManager.trafficTries(quick: true, again: true) == 1 && VPNManager.trafficTries(quick: false, again: true) == 2 && VPNManager.trafficTries(quick: false, again: false) == 3,
               "failover: one check of a VPN it started, two at a reconnect, three at a connect by hand")
+        // Reports 46 and 51: the longest drops. The early ask is over before the recheck, and only its silence shortens it.
+        check(1 + VPNManager.earlyAskTimeout < VPNManager.recheckAfterMiss && VPNManager.probeTimeout(earlySilent: false) == 5
+              && (2...3).contains(VPNManager.probeTimeout(earlySilent: true)), "probe: a VPN silent at the early ask too gets a shorter recheck, any other the full one")
+        check(!VPNManager.mayDoubtDNS(diedSilently: true, reconnectAttempt: 1, sameNetwork: true), "failover: the retry of a VPN that went silent is not checked twice for its DNS")
+        check(VPNManager.mayDoubtDNS(diedSilently: true, reconnectAttempt: 2, sameNetwork: true) && VPNManager.mayDoubtDNS(diedSilently: false, reconnectAttempt: 0, sameNetwork: true)
+              && VPNManager.mayDoubtDNS(diedSilently: false, reconnectAttempt: 1, sameNetwork: true), "failover: its second retry, the next VPN and a connect by hand still are")
+        check(VPNManager.mayDoubtDNS(diedSilently: true, reconnectAttempt: 1, sameNetwork: false), "failover: its first retry on another network is too")
         // A slow DNS holds up an automatic connect only when there is no address from last time to go on with.
         func goesOn(_ names: [String], tried: Set<String> = [], automatic: Bool = true) -> Bool {
             VPNManager.stopsWaiting(names: names, tried: tried, automatic: automatic) { $0 != "new.example" }
@@ -217,6 +224,20 @@ enum NetworkCheck {
         check(pin(Array(repeating: "AB", count: 32).joined(separator: ":"))["pinnedPeerCertSha256"] as? String == String(repeating: "ab", count: 32), "certificate pin: written the way Xray reads it")
         check(pin("bm90IGhleA==").isEmpty, "certificate pin: another form is left out, Xray would refuse the whole config")
         check(SmartConnect.retryDelay(round: -1) == 30, "Smart Connect retry: a bad round counts as the first")
+        // mKCP: Xray ignores the old "header" and "seed" without a word, so they go to the server as masks (report #53).
+        let kcp = { (k: [String: Any], mask: [String: Any]?) -> [[String: String]]? in
+            var st: [String: Any] = ["network": "kcp", "kcpSettings": k]
+            st["finalmask"] = mask
+            let masks = ((V2RayConfig.flattened(["settings": [String: Any](), "streamSettings": st])["streamSettings"] as? [String: Any])?["finalmask"] as? [String: Any])?["udp"] as? [[String: Any]]
+            return masks?.map { ($0["settings"] as? [String: String] ?? [:]).merging(["type": $0["type"] as? String ?? ""]) { a, _ in a } }
+        }
+        let mkcp = "mkcp-legacy"
+        check(kcp([:], nil) == nil && kcp(["header": ["type": "none"]], nil) == nil, "mkcp: nothing to add without a header and a seed")
+        check(kcp(["seed": "made-up"], nil) == [["type": mkcp, "value": "made-up"]], "mkcp: the seed")
+        check(kcp(["header": ["type": "wechat-video"]], nil) == [["type": mkcp, "header": "wechat"], ["type": mkcp]], "mkcp: the header outside, the plain scrambling under it")
+        check(kcp(["header": ["type": "srtp"], "seed": "made-up"], nil) == [["type": mkcp, "header": "srtp"], ["type": mkcp, "value": "made-up"]], "mkcp: header and seed")
+        check(kcp(["header": ["type": "dns", "domain": "example.com"]], nil)?.first == ["type": mkcp, "header": "dns", "value": "example.com"], "mkcp: the dns header keeps its name")
+        check(kcp(["seed": "made-up"], ["udp": [["type": "noise"]]])?.first?["type"] == "noise", "mkcp: masks the server's own config gives stay as they are")
         // Smart Connect with no VPN up: the first pick comes from the scores remembered on this network.
         let (p1, p2, p3) = (UUID(), UUID(), UUID()), today = Date(timeIntervalSince1970: 1_800_000_000)
         func seen(_ id: UUID, _ score: Int?, daysAgo: Double?, siteGap: Int = 0) -> SmartConnect.Remembered {
@@ -439,6 +460,12 @@ enum NetworkCheck {
         let next = sockopt("sl-try")["fallback"] as? [String: Any] ?? [:]
         check(["sl-try", "sl-split"].allSatisfy { sockopt($0)["dialMode"] as? String == "oob.0,0" && splits($0) },
               "xray config: a directly opened site never shows the filter its name in one piece")
+        // Report 48: a filter that joins two halves again. All of the hello in pieces shorter than the name, and pieces of TCP:
+        // Google refuses a browser's hello in as many TLS records.
+        let cuts = ((stream("sl-split")["finalmask"] as? [String: Any])?["tcp"] as? [[String: Any]] ?? []).filter { $0["type"] as? String == "fragment" }.compactMap { $0["settings"] as? [String: Any] }
+        check(cuts.count == 1 && cuts[0]["packets"] as? String == "1-1" && cuts[0]["maxSplit"] as? String == "0"
+              && (cuts[0]["lengths"] as? [String])?.last.flatMap(Int.init).map { (1..<"googlevideo.com".count).contains($0) } == true,
+              "xray config: no piece of a hello to YouTube's video servers holds their whole name")
         check(["noResponseFallbackDialerProxy", "failedDialFallbackDialerProxy", "noIPFallbackDialerProxy"].allSatisfy { next[$0] as? String == "proxy" }
               && [next["waitMs"], sockopt("sl-try")["tcpHandshakeTimeout"]].allSatisfy { (1...3000).contains($0 as? Int ?? 0) },
               "xray config: a site that does not open directly goes over the VPN")

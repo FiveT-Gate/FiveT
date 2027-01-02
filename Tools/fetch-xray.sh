@@ -23,15 +23,15 @@ XRAY_URL=https://github.com/patterniha/Xray-core/releases/download/v$XRAY_VERSIO
 # Iranian and private address ranges (categories "ir" and "private"), 38 KB, from Chocolate4U's
 # Iran-v2ray-rules (GPL-3.0), which publishes a new list every day; GEO_RELEASE is its date and time.
 # release.sh takes the newest one itself (python3 -I Tools/cores.py bump --auto), checked against GitHub's digest.
-GEO_RELEASE=202612291300
+GEO_RELEASE=202701021143
 GEO_SHA256=326ef58c98967d33f7103e650a732bcf522ae875e17dc9ac1170d6911b9444ff
 GEO_URL=https://github.com/Chocolate4U/Iran-v2ray-rules/releases/download/$GEO_RELEASE/geoip-lite.dat
 # Block Ads and Trackers: HaGeZi's Multi LIGHT (GPL-3.0; ads and trackers everywhere, made not to break sites) and
 # PersianBlocker's Iranian ones (AGPL-3.0), merged and checked by Tools/adblock.py. HaGeZi publishes every day and deletes
 # the release before it, so an old ADS_RELEASE cannot be downloaded again (the copy in build/deps stays);
 # release.sh takes the newest (cores.py bump --auto). PersianBlocker changes a few times a year: pinned by commit.
-ADS_RELEASE=37522026.364.29640
-ADS_SHA256=e758e92948fdad58cf4c2154a4426f99495a43197f1853c58bea99dabb2eef00
+ADS_RELEASE=37532027.2.29716
+ADS_SHA256=0e89f0fec88b6e0a34922261082df2f1dc09d9a52b76f2d78933392e6f77cd3d
 ADS_URL=https://raw.githubusercontent.com/hagezi/dns-blocklists/$ADS_RELEASE
 PERSIAN_COMMIT=cb87042aeaf3e08d20f14abf0c0b2f2e6a0f554e
 PERSIAN_URL=https://raw.githubusercontent.com/MasterKia/PersianBlocker/$PERSIAN_COMMIT

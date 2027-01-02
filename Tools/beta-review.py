@@ -428,12 +428,14 @@ def dns_way(events):
 
 
 def early_probe(events):
-    """Shadow (since the beta after 1.35.0.30): a silent V2Ray VPN asked again 1 s after the miss instead of 5 s. Against what
+    """Shadow (since the beta after 1.35.0.30; after 1.36.1 the early ask acts, and silent_drops counts it): a silent V2Ray VPN asked again 1 s after the miss instead of 5 s. Against what
     the recheck found: real drops it would have found about 4 s sooner, and VPNs it would have restarted although they came back."""
     # It is logged when it ends, up to 5 s after it asked, so also after the recheck's result: sorted by when it asked.
     asked = lambda e: when(e["t"]).timestamp() - (float(e.get("ms", 0)) / 1000 if e["k"] == "probe.early" else 0)
     n, waiting = collections.Counter(), {}
     for e in sorted((e for e in events if e["k"] in ("probe.early", "restart", "retry.skip", "outage")), key=asked):
+        if e.get("acts"):
+            continue
         if e["k"] == "probe.early":
             waiting[e.get("name")] = (asked(e), e.get("ok"))
             continue
@@ -450,6 +452,30 @@ def early_probe(events):
             f"themselves, {n['back']} short silences rightly left alone, {n['missed']} real drops not seen by it"]
 
 
+def side_lines(events):
+    """Since the beta after 1.36.1.1: local proxies for a script, each through another server, next to the VPN. They must not
+    disturb it, so the VPN restarts while one was open are counted too."""
+    E = [e for e in events if e["k"] in ("line.open", "line.close", "line.pause", "restart") or e["k"] == "network" and e.get("first")]
+    asked, opened, silent, paused, up, beside = 0, 0, 0, 0, 0, 0
+    for e in E:
+        if e["k"] == "line.open":
+            asked, silent, n = asked + (e.get("wanted") or 0), silent + (e.get("noAnswer") or 0), len(e.get("opened") or [])
+            opened, up = opened + n, up + n
+        elif e["k"] == "line.close":
+            up = max(0, up - 1)
+        elif e["k"] == "line.pause":
+            paused += bool(e.get("on"))
+        elif e["k"] == "restart":
+            beside += up > 0
+        else:
+            up = 0   # FiveT started: no line outlives it
+    if not asked:
+        return []
+    ends = collections.Counter(e.get("why") for e in E if e["k"] == "line.close")
+    return [f"- side lines: {opened} opened of {asked} asked, {silent} servers without an answer; closed: "
+            + (", ".join(f"{v}x {k}" for k, v in ends.most_common()) or "none") + f"; paused {paused} times; VPN restarts while one was open: {beside}"]
+
+
 def backups_and_repairs(events):
     """Since 1.35.0.8 (knowledge/seven-features.md): backups chosen for being unlike the failed VPN, servers repaired with
     another TLS hello, and whether a repaired server then carried traffic."""
@@ -463,6 +489,7 @@ def backups_and_repairs(events):
     shared = [e for e in events if e["k"] == "share"]
     if shared:
         R.append(f"- Share VPN: started {sum(bool(e.get('on')) for e in shared)} times" + "".join(f", {v}x {k}" for k, v in collections.Counter(e["why"] for e in shared if e.get("why")).most_common(3)))
+    R += side_lines(events)
     use = {}   # since 1.35.0.8, logged every 10 minutes: the last reading of each day is that day's total
     for e in events:
         if e["k"] == "data.use":
@@ -586,6 +613,34 @@ def score(events, screens=()):
     return R, passed and bool(events)
 
 
+def silent_drops(events):
+    """Since the beta after 1.36.1 (reports 46 and 51): a V2Ray VPN silent at the early ask too gets 3 s at the recheck, not 5, and the
+    retry of a VPN that went silent is not checked a second time for its DNS. How long each step took."""
+    R, first, found, back, died, retry, blamed, doubted = [], {}, [], 0, {}, [], 0, None
+    for e in events:
+        n, at = e.get("name"), when(e["t"]).timestamp()
+        if e["k"] == "probe" and e.get("limit"):
+            if not e.get("ok") and not e.get("misses"):
+                first[n] = at - float(e.get("ms", 0)) / 1000
+            elif e.get("misses") and float(e["limit"]) < 5:
+                back += bool(e.get("ok"))
+                if not e.get("ok") and n in first:
+                    found.append(at - first[n])
+        elif e["k"] == "restart":
+            died[n] = at if "stopped answering" in str(e.get("reason")) else 0
+        elif e["k"] == "v2ray.notraffic" and e.get("dnsAsked") is False and at - died.get(n, 0) <= 30:
+            retry.append(at - died.pop(n)); doubted = at
+        elif e["k"] == "dns.primary.blamed" and doubted and at - doubted <= 60:
+            blamed += 1
+    if found or back:
+        R.append(f"- silent at the early ask too, so 3 s at the recheck: {len(found)} VPNs left" + (f" after {pct(found, 50):.0f} s (median; 15 s before)" if found else "")
+                 + f", {back} answered in time and stayed")
+    if retry:
+        R.append(f"- own retries of a silent VPN that failed: {len(retry)}, {pct(retry, 50):.0f} s each (median), longest {max(retry):.0f} s (13 s when the DNS was checked too)"
+                 + f"; the DNS was to blame after all: {blamed}x (target 0)")
+    return R
+
+
 def self_check():
     assert on_vpn({"via": "utun100"}) and on_vpn({"via": "ppp0"}) and not on_vpn({"via": "en0"}), "on_vpn"
     ev = [{"t": "2026-12-18T10:00:00", "up": 100, "k": "outage.start"},
@@ -660,7 +715,14 @@ def self_check():
                       ep(241, False), back(400)])
     assert "1 real drops found sooner, 1 VPNs restarted" in er[0] and "1 short silences rightly" in er[0] and "1 real drops not seen" in er[0], er
     assert early_probe([gone(1), back(2)]) == []
+    assert early_probe([{**ep(1, False), "acts": True}, back(5)]) == [], "since it acts, silent_drops counts it"
     assert "1 real drops found sooner" in early_probe([ep(6, False, 5000), {"t": tm(10), "k": "retry.skip", "name": "A"}])[0]
+    pr = lambda s, ok, misses, limit: {"t": tm(s), "k": "probe", "name": "A", "ok": ok, "ms": 0, "misses": misses, "limit": limit}
+    mute = lambda s, **more: {"t": tm(s), "k": "v2ray.notraffic", "name": "A", "dnsAsked": False, **more}
+    sd = silent_drops([pr(0, False, 0, 5), pr(13, False, 1, 3), gone(13), mute(20), {"t": tm(28), "k": "dns.primary.blamed"}, pr(60, False, 0, 5), pr(66, True, 1, 3),
+                       pr(90, False, 0, 5), pr(105, False, 1, 5), gone(105), mute(118, dnsAsked=True)])
+    assert "1 VPNs left after 13 s" in sd[0] and "1 answered in time" in sd[0] and "failed: 1, 7 s each" in sd[1] and "after all: 1x" in sd[1], sd
+    assert silent_drops([gone(1), {"t": tm(8), "k": "v2ray.notraffic", "name": "A"}, {**pr(9, False, 1, 5)}]) == [], "older betas"
     qd = quicker_drops([{"t": tm(1), "k": "retry.skip"}, {"t": tm(5), "k": "up"}, {"t": tm(60), "k": "retry.skip"}, {"t": tm(100), "k": "lookup.cut"}, {"t": tm(120), "k": "up"}])
     assert "failing: 2, the next VPN up after 4 s" in qd[0] and "30 s: 1 " in qd[0] and "2 s: 1, a VPN was up within 15 s of 0" in qd[1] and quicker_drops([]) == [], qd
     fo = lambda s, a, b, started: {"t": tm(s), "k": "failover", "from": a, "to": b, "started": started, "tried": 1, "again": 0}
@@ -710,6 +772,10 @@ def self_check():
     assert backups_and_repairs([{"k": "v2ray.launch"}]) == []
     assert backups_and_repairs([{"k": "network.rule", "action": "connect", "name": "VPN-A", "did": True}]) == ["- arrivals at a network with a rule: 1, acted 1: 1x connect VPN-A"]
     assert backups_and_repairs([{"k": "share", "on": True}, {"k": "share", "on": False, "why": "Waiting for a VPN."}]) == ["- Share VPN: started 1 times, 1x Waiting for a VPN."]
+    ln = lambda k, **e: {"k": "line." + k, **e}
+    sl = side_lines([dr(0), ln("open", wanted=3, opened=["A", "B"], noAnswer=2), dr(1), ln("pause", on=True), ln("pause", on=False),
+                     ln("close", why="lost"), {"k": "network", "first": True}, dr(2)])
+    assert sl == ["- side lines: 2 opened of 3 asked, 2 servers without an answer; closed: 1x lost; paused 1 times; VPN restarts while one was open: 1"], sl
     du = lambda mb: {"k": "data.use", "day": "2026-12-24", "mb": mb}
     assert backups_and_repairs([du({"VPN-A": 5}), du({"VPN-A": 9, "VPN-B": 20})]) == ["- data counted per VPN (MB): 12-24 VPN-B 20, VPN-A 9"]
     br = backups_and_repairs([{"k": "failover.unlike", "to": "VPN-B", "insteadOf": "VPN-C"}, {"k": "server.repair", "name": "VPN-A", "worked": "safari"},
@@ -1452,7 +1518,8 @@ def main():
                  + " ".join(n for n, _ in top))
     R += netbird_link(D) + dns_reasons(D) + dns_way(D) + socket_lines(D)
     early = early_probe(D)
-    R += ["", "## Silent VPNs", ""] + early if early else []
+    silent = silent_drops(D)
+    R += ["", "## Silent VPNs", ""] + early + silent if early or silent else []
     for kind, words in (("smartdns.proxy", "company proxy's address replaced by the real one"), ("smartdns.proxy.stuck", "company proxy's address kept, nothing better (target 0)"),
                         ("smartdns.proxy.withheld", "company proxy's address held back, the public DNS was silent: the app asks again (target 0; up to 1.35.0.34 these counted as kept)")):
         ev = [e for e in D if e["k"] == kind]

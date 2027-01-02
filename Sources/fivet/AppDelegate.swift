@@ -137,10 +137,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             early.forEach(self.handleLink)
         }
         // A ready update restarts FiveT only when that interrupts nothing: no tunnel up, starting
-        // or reconnecting, and neither the menu, Settings nor a certificate review open.
+        // or reconnecting, no side line open, and neither the menu, Settings nor a certificate review open.
         Updater.shared.isBusy = { [weak self] in
             guard let self else { return true }
-            return !self.vpn.sessions.isEmpty || self.menuIsOpen || (self.settingsWindow?.isVisible ?? false) || CertReview.isOpen
+            return !self.vpn.sessions.isEmpty || MainActor.assumeIsolated { !SideLines.shared.lines.isEmpty } || self.menuIsOpen || (self.settingsWindow?.isVisible ?? false) || CertReview.isOpen
         }
         Updater.shared.startPeriodicChecks()
         Self.turnOnGeneralDefaults()
@@ -408,7 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         store.flush()             // a settings change from the last half second
         SSOStore.shared.flush()
         MainActor.assumeIsolated { WindscribeMax.all.forEach { $0.stopForQuit() } }   // never leave a built-in VPN on a scan's test route
-        MainActor.assumeIsolated { SmartConnect.shared.stopForQuit(); SharedVPN.shared.stopForQuit(); SmartLearner.shared.save(); DataUseStore.shared.save() }
+        MainActor.assumeIsolated { SideLines.shared.stopForQuit(); SmartConnect.shared.stopForQuit(); SharedVPN.shared.stopForQuit(); SmartLearner.shared.save(); DataUseStore.shared.save() }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

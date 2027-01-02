@@ -126,6 +126,7 @@ private final class TunnelSession {
     var restartWhy: String?           // …and the reason the menu gives until it is back (nil: "Connection lost")
     var probing = false               // a watchdog probe is in flight
     var probeFailures = 0             // consecutive watchdog misses
+    var earlySilentAt: Date?          // the miss (its firstMissAt) after which the early ask got no answer either
     var firstMissAt: Date?            // when the current run of misses began (for "silent for N s")
     var probeMs: [Double] = []        // the last watchdog probe times of a VPN (a miss counts as 9999), for the slow check
     var slowSince: Date?              // when the current slow spell began (shadow mode: logged, not acted on)
@@ -134,6 +135,7 @@ private final class TunnelSession {
     var recheckTimer: Timer?          // a VPN that missed one probe is asked again soon (recheckAfterMiss)
     var lookedUp: [String: [String]] = [:]   // V2Ray: the server names and the addresses this run started with
     var diedSilently = false          // the watchdog found it dead (no network change, no sleep): one failed retry, then the next VPN
+    var silentOver = ""               // …and the Mac's address it ran over then
     var memoryTried: Set<String> = []  // names whose remembered address was tried without the tunnel coming up
     var wakeCheck = false             // the Mac woke since this tunnel came up: the next probe decides alone
     var quietErrors: [String: (since: Date, skipped: Int)] = [:]   // a repeated Xray error line: logged once a minute
@@ -208,7 +210,13 @@ final class VPNManager: ObservableObject {
     @Published private(set) var needsSetup = false
     /// The kill switch is blocking the Mac's internet now (a VPN that carried all traffic is down
     /// and nobody switched it off).
-    @Published private(set) var killSwitchActive = false
+    @Published private(set) var killSwitchActive = false {
+        didSet {
+            guard killSwitchActive != oldValue else { return }
+            let on = killSwitchActive
+            DispatchQueue.main.async { MainActor.assumeIsolated { SideLines.shared.pause(on) } }
+        }
+    }
 
     /// A one-time code this close to the end of its 30 s window is not sent; the next one is used.
     static let totpBoundarySeconds = 4
@@ -219,6 +227,11 @@ final class VPNManager: ObservableObject {
     static let watchdogInterval: TimeInterval = 10
     static let fortiProbeEvery: TimeInterval = 20
     static let recheckAfterMiss: TimeInterval = 5
+    /// A V2Ray VPN is also asked 1 s after a miss, for 3.5 s: over before the recheck. Silent then too, the recheck waits 3 s
+    /// instead of 5, so a dead server is left 13 s after its first silent probe, not 15 (reports 46 and 51). The early ask
+    /// restarts nothing by itself. Replayed over a week: 11 real drops 2 s sooner, 1 VPN restarted that came back by itself.
+    static let earlyAskTimeout: TimeInterval = 3.5
+    nonisolated static func probeTimeout(earlySilent: Bool) -> TimeInterval { earlySilent ? 3 : 5 }
     /// A VPN that answers its probes but slowly: real sites time out while the watchdog is content (2026-12-19 22:22-23:30,
     /// probes 0.8 s median and 20% over 1.5 s against 0.2-0.4 s and under 6% on good days). Shadow mode: a slow spell is
     /// only logged ("slow.shadow"); the beta review compares the spells with the sites and the user's hand changes
@@ -1426,9 +1439,13 @@ final class VPNManager: ObservableObject {
         let again = s.reconnectAttempt > 0 || s.failedOver
         let tries = Self.trafficTries(quick: s.diedSilently || (s.failedOver && chain.retries(s.connection.id) == 0), again: again)
         let dnsTag = s.dnsTag
+        let last = attempt >= tries
+        let mayDoubt = Self.mayDoubtDNS(diedSilently: s.diedSilently, reconnectAttempt: s.reconnectAttempt,
+                                        sameNetwork: !s.silentOver.isEmpty && s.silentOver == s.pendingNetwork.outerIP)
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + (attempt == 1 ? 0.7 : again ? 1 : 2)) { [weak self, weak s] in
             let port = s?.appProxyPort
-            let ok = TunnelDNS.shared.prove(dnsTag, last: attempt >= tries) {
+            let doubtDNS = last && (mayDoubt || TunnelDNS.shared.wasToBlame)
+            let ok = TunnelDNS.shared.prove(dnsTag, last: doubtDNS) {
                 Self.v2rayCarriesTraffic(timeout: again ? 5 : 6, socksPort: port, ownerPID: pid)
             }
             DispatchQueue.main.async {
@@ -1436,14 +1453,14 @@ final class VPNManager: ObservableObject {
                 if ok {
                     Log.shared.write("[\(s.name)] the server carries traffic")
                     self.tunnelUp(s)
-                } else if attempt < tries {
+                } else if !last {
                     Log.shared.write("[\(s.name)] no answer through the server yet (try \(attempt))", level: .debug)
                     s.status.detail = "Checking the server (try \(attempt + 1))…"
                     self.publish()
                     self.checkV2Ray(s, attempt: attempt + 1)
                 } else {
                     Log.shared.write("[\(s.name)] no web request got through the server", level: .error)
-                    self.noTrafficSnapshot(s)
+                    self.noTrafficSnapshot(s, dnsAsked: doubtDNS)
                     s.lastErrorLine = Self.v2rayNoTraffic
                     self.endRun(s)
                 }
@@ -1455,6 +1472,14 @@ final class VPNManager: ObservableObject {
     /// for a server that went silent (it already missed two probes) and for the first go of one a failover started: the
     /// next VPN is the quicker way back (felt outage <= 30 s). In 54 failovers every VPN that worked was up in 5 s.
     nonisolated static func trafficTries(quick: Bool, again: Bool) -> Int { quick ? 1 : again ? 2 : 3 }
+
+    /// Whether a VPN that fails its check is asked once more with its DNS set the other way (TunnelDNS.prove, about 5.5 s). Not at
+    /// the first retry of one that went silent: that is a dead server, and the next VPN waits for it (2026-12-30: 31 s without
+    /// internet instead of 26). The next VPN is asked both ways, and so is this one at its second retry when there is no other,
+    /// on another network than the one it went silent on, and when the DNS was to blame the last time.
+    nonisolated static func mayDoubtDNS(diedSilently: Bool, reconnectAttempt: Int, sameNetwork: Bool) -> Bool {
+        !diedSilently || reconnectAttempt > 1 || !sameNetwork
+    }
 
     /// Ends the running program as a failed attempt, not a disconnect: processEnded then says why,
     /// or tries again when this was a reconnect.
@@ -2552,17 +2577,21 @@ final class VPNManager: ObservableObject {
         for s in live where !s.external && s.status.phase == .connected && !s.probing && (only == nil || s === only) {
             // Forti keeps its 20 s pace, misses or not: each Forti restart is a login, and some gateways ban after 3.
             if tick, !s.connection.isOtherVPN, let last = s.lastProbeAt, now.timeIntervalSince(last) < Self.fortiProbeEvery - 2 { continue }
+            // Its recheck is due: a tick comes up to 0.5 s before it, when the early ask has not ended yet (QA lab Q12, 2026-12-31).
+            if tick, s.recheckTimer != nil { continue }
             // Smart Connect's tests (side Xrays, downloads) can fill the link: a miss then says nothing about the VPN.
             if s.connection.isOtherVPN, MainActor.assumeIsolated({ SmartConnect.shared.running || SmartConnect.shared.looking }) { continue }
             s.lastProbeAt = now
             let server: String, name: String
             let check: () -> Bool
+            // Only the recheck itself (`only`): a probe after the network came back gets the full time.
+            let timeout = Self.probeTimeout(earlySilent: only != nil && s.firstMissAt != nil && s.earlySilentAt == s.firstMissAt)
             if s.connection.isV2Ray {
                 // Xray answers DNS and pings itself, server or no server: only a real request says.
                 server = "the V2Ray server"
                 name = "a web request"
                 let port = s.appProxyPort, pid = s.process?.processIdentifier
-                check = { Self.v2rayCarriesTraffic(timeout: 5, socksPort: port, ownerPID: pid) }
+                check = { Self.v2rayCarriesTraffic(timeout: timeout, socksPort: port, ownerPID: pid) }
             } else {
                 guard let n = s.status.network,
                       let dns = n.dnsServers.first(where: { Self.ipv4($0, isCoveredBy: n.routes) }) else {
@@ -2588,7 +2617,8 @@ final class VPNManager: ObservableObject {
                     // Sent before a sleep: its answer (or its silence) says nothing about the tunnel now.
                     guard epoch == self.sleepCount, !self.asleep else { return }
                     guard s.status.phase == .connected, self.live.contains(where: { $0 === s }) else { return }
-                    Diag.event("probe", ["name": s.name, "ok": alive, "ms": ms, "misses": s.probeFailures, "wakeCheck": s.wakeCheck, "target": server])
+                    Diag.event("probe", ["name": s.name, "ok": alive, "ms": ms, "misses": s.probeFailures, "wakeCheck": s.wakeCheck, "target": server,
+                                         "limit": s.connection.isV2Ray ? timeout : 0])
                     if s.connection.isOtherVPN { self.noteProbeTime(alive ? ms : 9999, s) }
                     if alive {
                         if s.connection.isOtherVPN { MainActor.assumeIsolated { SmartLearner.shared.alive(s.connection.id) } }
@@ -2614,14 +2644,14 @@ final class VPNManager: ObservableObject {
                     let limit = Self.missesToRestart(s.connection)
                     s.status.health = "not answering for \(silent)s"
                     Log.shared.write("[\(s.name)] watchdog: \(server) did not answer (\(s.probeFailures)/\(limit))", level: .error)
-                    if s.probeFailures == 1, s.connection.isV2Ray, Diag.enabled {
-                        // Shadow mode: a dead server takes 12-15 s to notice, most of the 15 s a drop may last. Would asking after
-                        // 1 s find it sooner, or restart VPNs that recover by themselves? Only logged, the recheck below decides.
-                        let port = s.appProxyPort, pid = s.process?.processIdentifier, vpn = s.name
-                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+                    if s.probeFailures == 1, s.connection.isV2Ray {
+                        // Its silence only shortens the recheck below, which still decides (probeTimeout).
+                        let port = s.appProxyPort, pid = s.process?.processIdentifier, vpn = s.name, miss = s.firstMissAt
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) { [weak s] in
                             let asked = Date()
-                            let ok = Self.v2rayCarriesTraffic(timeout: 5, socksPort: port, ownerPID: pid)
-                            Diag.event("probe.early", ["name": vpn, "ok": ok, "ms": Date().timeIntervalSince(asked) * 1000])
+                            let ok = Self.v2rayCarriesTraffic(timeout: Self.earlyAskTimeout, socksPort: port, ownerPID: pid)
+                            Diag.event("probe.early", ["name": vpn, "acts": true, "ok": ok, "ms": Date().timeIntervalSince(asked) * 1000])
+                            if !ok { DispatchQueue.main.async { s?.earlySilentAt = miss } }
                         }
                     }
                     if s.probeFailures < limit, s.connection.isOtherVPN {
@@ -2651,6 +2681,7 @@ final class VPNManager: ObservableObject {
                             return
                         }
                         s.diedSilently = s.connection.isOtherVPN
+                        s.silentOver = s.status.network?.outerIP ?? ""
                         self.restart(s, reason: "tunnel stopped answering (\(server) silent for \(silent)s)")
                     }
                 }
@@ -2995,7 +3026,7 @@ final class VPNManager: ObservableObject {
 
     /// A V2Ray run whose server carried no traffic: where its server's packets and the default route went, and what the
     /// other tunnels were doing (the kill switch case: Xray never came back while a Forti tunnel over it kept retrying).
-    private func noTrafficSnapshot(_ s: TunnelSession) {
+    private func noTrafficSnapshot(_ s: TunnelSession, dnsAsked: Bool) {
         guard Diag.enabled else { return }
         let others = live.filter { $0 !== s }.map { "\($0.name) \($0.status.phase) attempt \($0.reconnectAttempt)" }
         let servers = s.serverIPs, blocked = killSwitchActive, allow = blockArgs, attempt = s.reconnectAttempt, name = s.name
@@ -3005,7 +3036,7 @@ final class VPNManager: ObservableObject {
                     .first { $0.trimmingCharacters(in: .whitespaces).hasPrefix("interface:") }
                     .map { String($0.split(separator: ":").last ?? "").trimmingCharacters(in: .whitespaces) } ?? "none"
             }
-            Diag.event("v2ray.notraffic", ["name": name, "attempt": attempt, "blocked": blocked, "allow": allow, "others": others,
+            Diag.event("v2ray.notraffic", ["name": name, "attempt": attempt, "dnsAsked": dnsAsked, "blocked": blocked, "allow": allow, "others": others,
                                            "defaultVia": iface("default"), "serverVia": servers.map { "\($0) via \(iface($0))" }])
         }
     }

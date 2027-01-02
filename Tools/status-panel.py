@@ -58,6 +58,7 @@ KINDS = [
     ("NO DNS THROUGH THE VPN", "A VPN was connected but its name lookups could not be set", True),
     ("took the default route", "A VPN change made NetBird build its links again", False),
     ("names failed with Wi-Fi", "Name lookups failed the new way, so FiveT used the old way", False),
+    ("SIDE LINE LOST", "A side line (a local proxy for a script) stopped before its time", False),
     ("DNS cache NOT", "Old name lookups may have stayed after a VPN change", False),
 ]
 

@@ -404,6 +404,9 @@ def q12():
     felt = o["awakeSeconds"] if o else took
     record("Q12", "a retry that keeps failing is skipped", up and restarts == 0 and skipped == 1,
            f"on QA-B after {took:.0f}s, felt outage {felt:.1f}s (target 20s), retries of QA-A {restarts}, skipped {skipped}", budget_ok=felt <= 20)
+    # Reports 46 and 51: QA-A was silent at the early ask too, so the recheck that decided waited 3 s, not 5.
+    rechecks = [e.get("limit") for e in diag("probe", t0) if e["name"] == "QA-A" and not e["ok"] and e.get("misses")]
+    record("Q12", "a silent early ask shortens the recheck", rechecks == [3], f"limits of the rechecks: {rechecks}")
 
 
 def q13():

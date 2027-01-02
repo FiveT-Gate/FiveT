@@ -7,7 +7,13 @@ enum MCPCheck {
     private static let store = #"""
         {"version":3,"adBlock":true,"serverlessSites":false,"sharePassword":"share-secret-1","shareKey":"share-secret-2","connections":[
           {"id":"00000000-0000-0000-0000-000000000001","name":"Germany","kind":"v2ray","host":"192.0.2.1","v2rayOutbound":"{\"protocol\":\"wireguard\"}"},
-          {"id":"00000000-0000-0000-0000-000000000002","name":"France","kind":"v2ray","host":"192.0.2.2","v2rayOutbound":"{\"protocol\":\"vless\"}"}]}
+          {"id":"00000000-0000-0000-0000-000000000002","name":"France","kind":"v2ray","host":"192.0.2.2","v2rayOutbound":"{\"protocol\":\"vless\"}"},
+          {"id":"00000000-0000-0000-0000-000000000003","name":"Knight","kind":"v2ray","host":"one.hidden.example","v2rayOutbound":"{\"protocol\":\"vless\",\"id\":\"hidden-1\"}","v2rayServers":[
+            {"name":"Berlin","link":"vless://hidden-1@one.hidden.example:443","outbound":"{\"protocol\":\"vless\",\"id\":\"hidden-1\"}","host":"one.hidden.example","port":443},
+            {"name":"Berlin again","link":"vless://hidden-1@one.hidden.example:443#2","outbound":"{\"protocol\":\"vless\",\"id\":\"hidden-1\"}","host":"one.hidden.example","port":443},
+            {"name":"198.51.100.7","link":"vless://hidden-2@198.51.100.7:443","outbound":"{\"protocol\":\"vless\",\"id\":\"hidden-2\"}","host":"198.51.100.7","port":443},
+            {"name":"TWO.hidden.example","link":"vless://hidden-3@two.hidden.example:443","outbound":"{\"protocol\":\"vless\",\"id\":\"hidden-3\"}","host":"two.hidden.example","port":443},
+            {"name":"Tunnel","link":"","outbound":"{\"protocol\":\"wireguard\"}","host":"192.0.2.9","port":51820}]}]}
         """#
 
     static func run() -> Never {
@@ -132,6 +138,66 @@ enum MCPCheck {
         for (key, on) in lowers { check(MCPTools.whatItLowers(key, on) != nil && MCPTools.whatItLowers(key, !on) == nil, "\(key) \(on ? "on" : "off") asks the user, \(on ? "off" : "on") does not") }
         MCPTools.onMain { ConnectionStore.shared.verbosePackets = true }
         check(MCPTools.onMain { MCPTools.whatItLowers("detailed_log", true) } != nil, "detailed_log on asks the user when packet traces are on (the log then names the sites)")
+
+        // Side lines. Nothing here reaches the network: the servers are made up and the lines are `sleep`.
+        let names = Set(tools.compactMap { $0["name"] as? String })
+        check(names.isSuperset(of: ["list_servers", "open_side_lines", "list_side_lines", "close_side_lines"]) && MCPServer.instructions.contains("open_side_lines"), "side lines: the four tools are listed")
+        let listed = ok(tool("list_servers", ["connection": "knight"])), servers = payload(["result": listed])["servers"] as? [[String: Any]] ?? []
+        let ids = servers.compactMap { $0["id"] as? String }
+        check(servers.count == 3 && Set(ids).count == 3 && ids.allSatisfy { $0.count == 16 } && servers.first?["name"] as? String == "Berlin" && servers.first?["last_test"] is NSNull,
+              "list_servers: each server once, without WireGuard, with an id, its name and no test yet")
+        let shown = "\(listed)".lowercased()
+        check(!["hidden", "198.51", "192.0.2", "vless"].contains { shown.contains($0) }, "list_servers: no address, link, key or protocol, not even as a name")
+        check(payload(tool("list_servers", ["connection": "France"]))["count"] as? Int == 1, "list_servers: a single server counts as one")
+        for (args, word) in [(["connection": "Atlantis"], "Knight"), (["connection": "Germany"], "Germany"), ([:], "connection")] as [([String: Any], String)] {
+            let r = ok(tool("list_servers", args))
+            check(r["isError"] as? Bool == true && (payload(["result": r])["message"] as? String)?.contains(word) == true, "list_servers \(args): refused with the reason")
+        }
+        let one = ids.first ?? ""
+        for (args, word) in [(["count": 0], "count"), (["count": 11], "count"), (["count": "many"], "count"), (["minutes": 0], "minutes"), (["minutes": 1441], "minutes"),
+                             (["count": 1, "server_ids": [one]], "not both"), (["server_ids": [String]()], "server_ids"), (["server_ids": one], "server_ids"),
+                             (["server_ids": [one, one]], "server_ids"), (["exclude": one], "exclude")] as [([String: Any], String)] {
+            let r = ok(tool("open_side_lines", args.merging(["connection": "Knight"]) { a, _ in a }))
+            check(r["isError"] as? Bool == true && (payload(["result": r])["message"] as? String)?.contains(word) == true, "open_side_lines \(args.keys.sorted()) wrong: refused, naming it")
+        }
+        let none = ok(tool("open_side_lines", ["connection": "Knight", "server_ids": ["0000000000000000"]]))
+        check(none["isError"] as? Bool == true && payload(tool("list_side_lines"))["count"] as? Int == 0, "open_side_lines: an id that does not exist opens nothing")
+        check(SideLines.refusal(blocking: true, card: "en0", free: 10, wanted: 1) != nil && SideLines.refusal(blocking: false, card: nil, free: 10, wanted: 1) != nil
+              && SideLines.refusal(blocking: false, card: "en0", free: 2, wanted: 3) != nil && SideLines.refusal(blocking: false, card: "en0", free: 3, wanted: 3) == nil,
+              "side lines: refused while the kill switch blocks, without Wi-Fi or Ethernet, and above \(SideLines.most)")
+
+        func main<T>(_ body: @MainActor () -> T) -> T { MCPTools.onMain { MainActor.assumeIsolated(body) } }
+        func line(_ seconds: Double = 60) -> (id: String, process: Process, watcher: SideLines.Watcher?) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sleep"); p.arguments = ["100"]
+            try? p.run()
+            let w = SideLines.watch(p.processIdentifier), s = SideLines.Server(id: "00", name: "Test", server: V2RayServer(name: "Test", outbound: "", host: "", port: 0))
+            return (main { SideLines.shared.keep(SmartConnect.Side(process: p, port: 9), w, server: s, connection: "Knight", seconds: seconds).id }, p, w)
+        }
+        func soon(_ ok: () -> Bool) -> Bool { for _ in 0..<40 { if ok() { return true }; Thread.sleep(forTimeInterval: 0.05) }; return ok() }
+        func still(_ p: Process) -> Bool {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            return proc_pidinfo(p.processIdentifier, PROC_PIDTBSDINFO, 0, &info, size) == size && info.pbi_status == UInt32(SSTOP)
+        }
+        func open() -> Int { main { SideLines.shared.lines.count } }
+        let a = line(), b = line(), short = line(0.4)
+        check(soon { !short.process.isRunning && open() == 2 } && short.watcher?.process.isRunning == false && a.process.isRunning, "a side line ends at its time limit, the others stay")
+        main { SideLines.shared.pause(true) }
+        check(soon { still(a.process) && still(b.process) }, "the kill switch blocks: every side line is held still")
+        let held2 = payload(tool("list_side_lines"))["lines"] as? [[String: Any]] ?? []
+        check(held2.count == 2 && held2.allSatisfy { $0["paused"] as? Bool == true && $0["answers"] as? Bool == false && $0["proxy"] as? String == "http://127.0.0.1:9" }, "list_side_lines: paused")
+        let closed = payload(tool("close_side_lines", ["lines": [a.id, "nope"]]))
+        check(closed["closed"] as? [String] == [a.id] && closed["not_open"] as? [String] == ["nope"] && closed["still_open"] as? Int == 1 && soon { !a.process.isRunning }, "close_side_lines: one by id, also while it is held still")
+        main { SideLines.shared.pause(false) }
+        check(soon { !still(b.process) } && b.process.isRunning, "the block ends: the side line goes on")
+        kill(b.process.processIdentifier, SIGKILL)
+        check(soon { open() == 0 && b.watcher?.process.isRunning == false }, "a side line whose Xray died is taken off the list")
+        let c = line()
+        try? c.watcher?.pipe.fileHandleForWriting.close()   // what macOS does when FiveT crashes
+        check(soon { !c.process.isRunning && open() == 0 }, "FiveT crashes: the side line's Xray ends too")
+        _ = line(); let last = line()
+        check((payload(tool("close_side_lines"))["closed"] as? [String])?.count == 2 && open() == 0 && soon { !last.process.isRunning }, "close_side_lines without ids closes all")
         return failed
     }
 

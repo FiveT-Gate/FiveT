@@ -203,6 +203,8 @@ class Watch:
             return f"{t} {n} did not answer as saved, it does with the {e['worked']} handshake: used on this network for 7 days"
         if k == "share" and "Port" in str(e.get("why")):   # since 1.35.0.8
             return f"{t} Share VPN cannot start: {e['why']}"
+        if k == "line.close" and e.get("why") == "lost":   # since the beta after 1.36.1.1
+            return f"{t} SIDE LINE LOST: {n}'s line through {e.get('server')} stopped after {e.get('minutes')} min, before its time limit"
         if k == "network.rule" and e.get("did"):   # since 1.35.0.8
             return f"{t} the rule of this network was followed: {e.get('action')} {n or ''}".rstrip()
         if k == "smart.kept.skip":
@@ -410,6 +412,8 @@ def self_check():
     assert w.diag(fp(True), now=0) is None and "first pick A did not work" in (w.diag(fp(False), now=0) or "")
     assert all("one login" in (w.diag({**fp(False), "login": True, **more}, now=0) or "") for more in ({}, {"sent": True}))
     assert "stays in the test" in (w.diag({**fp(False), "login": True, "sent": False}, now=0) or "")
+    # Quiet on purpose, also since the early ask shortens the recheck (reports 46 and 51): the restart that may follow is told, the review counts.
+    assert w.diag({"k": "probe.early", "t": "2026-12-27T05:00:00", "name": "A", "ok": False, "ms": 3500}, now=0) is None
     rf = lambda n: w.diag({"k": "retry.failed", "t": "2026-12-27T05:00:00", "name": "A", "count": n}, now=0)
     assert rf(1) is None and "straight to the next VPN" in (rf(2) or "") and rf(3) is None
     sf = lambda n: w.diag({"k": "start.failed", "t": "2026-12-29T05:00:00", "name": "A", "count": n}, now=0)
@@ -420,6 +424,8 @@ def self_check():
     assert "worked with the tunnel (1 time" in (w.diag({"k": "dns.primary.blamed", "t": "2026-12-29T05:00:00", "count": 1}, now=0) or "")
     rp = lambda worked: {"k": "server.repair", "t": "2026-12-24T05:00:00", "name": "A", "tried": ["safari"], "worked": worked}
     assert w.diag(rp(""), now=0) is None and "safari handshake" in (w.diag(rp("safari"), now=0) or "")
+    lc = lambda why: w.diag({"k": "line.close", "t": "2027-01-02T05:00:00", "name": "A", "server": "Berlin", "why": why, "minutes": 7}, now=0)
+    assert all(lc(why) is None for why in ("asked", "time limit", "quit")) and "SIDE LINE LOST: A's line through Berlin stopped after 7 min" in (lc("lost") or "")
     assert w.block_overdue(now=5) is None and "BLOCKING" in (w.block_overdue(now=11) or "")
     assert "lifted after 12s" in (w.diag({"k": "ks.off", "t": "2026-12-20T05:00:12"}, now=12) or "")
     assert w.diag({"k": "outage", "t": "x" * 19, "awakeSeconds": 9}) is None

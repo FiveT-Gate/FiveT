@@ -449,7 +449,32 @@ enum V2RayConfig {
             st["tlsSettings"] = tls
             o["streamSettings"] = st
         }
+        if var st = o["streamSettings"] as? [String: Any], let masks = kcpMasks(st) {
+            st["finalmask"] = masks
+            o["streamSettings"] = st
+        }
         return o
+    }
+
+    /// mKCP's header and seed in the place where Xray reads them now. It ignores the old "header" and "seed" in kcpSettings
+    /// without a word, so such a server never answered (report #53). The header is the outer mask, as on the server; a seed
+    /// scrambles under it, and without a seed the old plain scrambling stays.
+    private static func kcpMasks(_ st: [String: Any]) -> [String: Any]? {
+        guard ["kcp", "mkcp"].contains((st["network"] as? String ?? "").lowercased()), st["finalmask"] == nil,
+              let kcp = st["kcpSettings"] as? [String: Any] else { return nil }
+        let header = kcp["header"] as? [String: Any] ?? [:]
+        let type = (header["type"] as? String ?? "none").lowercased(), seed = kcp["seed"] as? String ?? ""
+        let hasHeader = !type.isEmpty && type != "none"
+        guard hasHeader || !seed.isEmpty else { return nil }
+        func mask(_ settings: [String: String]) -> [String: Any] { ["type": "mkcp-legacy", "settings": settings] }
+        var udp: [[String: Any]] = []
+        if hasHeader {
+            var settings = ["header": type == "wechat-video" ? "wechat" : type]
+            if let domain = header["domain"] as? String, !domain.isEmpty { settings["value"] = domain }
+            udp.append(mask(settings))
+        }
+        udp.append(mask(seed.isEmpty ? [:] : ["value": seed]))
+        return ["udp": udp]
     }
 
     /// The server an outbound connects to.
@@ -929,7 +954,7 @@ enum V2RayConfig {
         let ip: [String: Any] = ["tcpUserTimeout": 4000, "domainStrategy": "ForceIP"]
         let orVPN = noResponseFallback("proxy").merging(["failedDialFallbackDialerProxy": "proxy", "noIPFallbackDialerProxy": "proxy"]) { a, _ in a }
         return [masked("sl-try", splits: true, sockopt: ip.merging(["tcpHandshakeTimeout": 2000, "fallback": orVPN]) { a, _ in a }),
-                masked("sl-split", splits: true, sockopt: ip)]
+                masked("sl-split", splits: true, fine: true, sockopt: ip)]
             + (1...3).map { ["protocol": "blackhole", "tag": "sl-no\($0)"] }
     }
     /// A selector is the start of a tag: "proxy" is the VPN server alone.
@@ -937,9 +962,13 @@ enum V2RayConfig {
 
     /// A direct way out whose writes are merged and, with `splits`, whose first packet (the TLS hello) leaves in
     /// pieces with an out-of-band byte (patterniha's oob method), so the filter cannot read the name in it.
-    static func masked(_ tag: String, splits: Bool, sockopt: [String: Any], redirect: String? = nil) -> [String: Any] {
+    /// `fine` cuts the whole hello, 14 bytes at a time: never "googlevideo.com" (15) in one piece. Report 48, measured 2026-12-31
+    /// on a line whose filter puts the two halves together again: 0 of 6 connections and 0 of 3 videos with one cut, 40 of 40
+    /// and 3 of 3 with this. Pieces of TCP, not of TLS (packets "tlshello"): Google refuses a browser's hello in 10-byte TLS records.
+    static func masked(_ tag: String, splits: Bool, fine: Bool = false, sockopt: [String: Any], redirect: String? = nil) -> [String: Any] {
         let merge: [String: Any] = ["type": "merge", "settings": ["times": 100, "delayMs": 30, "maxBytes": 16384] as [String: Any]]
-        let split: [String: Any] = ["type": "fragment", "settings": ["packets": "1-1", "lengths": ["43"], "delays": ["30"], "maxSplit": "2"] as [String: Any]]
+        let pieces: [String: Any] = fine ? ["lengths": ["43", "14"], "delays": ["1"], "maxSplit": "0"] : ["lengths": ["43"], "delays": ["30"], "maxSplit": "2"]
+        let split: [String: Any] = ["type": "fragment", "settings": pieces.merging(["packets": "1-1"]) { a, _ in a }]
         var so = sockopt
         if splits { so["dialMode"] = "oob.0,0" }
         var o: [String: Any] = ["protocol": "freedom", "tag": tag,

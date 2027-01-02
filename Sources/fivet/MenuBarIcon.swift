@@ -14,7 +14,7 @@ enum MenuBarIcon: CaseIterable {
 
     /// The raw values are saved in connections.json: do not rename them.
     enum Style: String, Codable, CaseIterable, Identifiable {
-        case disguise, cat, ghost, ninja, submarine, dots, coffin, cypress
+        case disguise, cat, ghost, ninja, submarine, dots, coffin, spout
         var id: String { rawValue }
         var title: String {
             switch self {
@@ -25,7 +25,7 @@ enum MenuBarIcon: CaseIterable {
             case .submarine: return "Submarine"
             case .dots: return "Five Dots"
             case .coffin: return "Coffin"
-            case .cypress: return "Cypress"
+            case .spout: return "Spout"
             }
         }
     }
@@ -61,7 +61,7 @@ enum MenuBarIcon: CaseIterable {
         case .submarine: submarine()
         case .dots: dots()
         case .coffin: coffin()
-        case .cypress: cypress()
+        case .spout: spout()
         }
     }
 
@@ -205,26 +205,6 @@ enum MenuBarIcon: CaseIterable {
         }
     }
 
-    /// The cypress of the Persepolis reliefs.
-    private func cypress() {
-        let tree = Self.shape((10, 0.4)) {
-            $0.quad(15.6, 10.6, by: 15.4, 6); $0.quad(10, 15, by: 15.6, 15); $0.quad(4.4, 10.6, by: 4.4, 15); $0.quad(10, 0.4, by: 4.6, 6)
-        }
-        func leaves() {
-            for y in [7.2, 10.2, 13.2] as [CGFloat] { Self.line((10, y), (7.4, y - 2.4), 1); Self.line((10, y), (12.6, y - 2.4), 1) }
-            Self.line((10, 5), (10, 15), 1)
-        }
-        Self.bar(9, 14.5, 2, 3.2, 0.5).fill()
-        switch self {
-        case .off: Self.outline(tree, 1.4)
-        case .half: Self.filled(tree, from: 10, 1.4)
-        case .almost: Self.filled(tree, from: 6, 1.4)
-        case .connected: tree.fill(); Self.erase(leaves)
-        case .error: tree.fill(); Self.erase { Self.cross(10, 10, 2, 1.8) }
-        case .scanning: tree.fill(); Self.erase { Self.glass(9.3, 9, 2.3, 1.6, 1.9) }
-        }
-    }
-
     /// The lid slides off a closed coffin, and a skeleton is home.
     private func coffin() {
         func box(_ dx: CGFloat = 0) -> NSBezierPath {
@@ -251,6 +231,38 @@ enum MenuBarIcon: CaseIterable {
             Self.circle(8.6, 5.6, 1).fill(); Self.circle(11.4, 5.6, 1).fill()
         case .error: box().fill(); Self.erase { Self.cross(10, 8, 2.8, 1.8) }
         case .scanning: box().fill(); Self.erase { Self.glass(9.2, 6.6, 2.7, 1.6, 2.2) }
+        }
+    }
+
+    /// The picture-book whale swims left: sleeps when off, blows when connected, belly up when it fails.
+    private func spout() {
+        let body = Self.shape((1, 11.4)) {
+            $0.quad(7, 6, by: 1, 6); $0.quad(13.4, 10.2, by: 11.4, 6); $0.quad(15, 6.8, by: 15, 9.6)
+            $0.quad(11.8, 3.4, by: 12.2, 6.4); $0.quad(15.8, 4.6, by: 14.6, 3); $0.quad(19.6, 2.6, by: 16.8, 2.4)
+            $0.quad(17.4, 6.8, by: 19.6, 5.8); $0.quad(8.6, 17, by: 18.4, 17); $0.quad(1, 11.4, by: 1, 17)
+        }
+        /// The tail stays solid: its two halves are too small for a line on each side.
+        func hollow(from level: CGFloat) {
+            Self.filled(body, from: level, 1.5)
+            Self.clipped(11, 0, 9, 7) { body.fill() }
+        }
+        func water(_ y: CGFloat, _ h: CGFloat, _ w: CGFloat) {
+            for side in [-1, 1] as [CGFloat] {
+                Self.stroke(Self.shape((7, y), close: false) { $0.quad(7 + side * w, y - h * 0.55, by: 7 + side * w * 0.25, y - h * 1.5) }, 1.5)
+            }
+        }
+        switch self {
+        case .off: hollow(from: 18); Self.stroke(Self.shape((3.9, 11), close: false) { $0.quad(6.9, 11, by: 5.4, 13.1) }, 1.3)
+        case .half: hollow(from: 13.6); Self.circle(5.2, 10.8, 1.1).fill(); Self.circle(7, 3.6, 1).fill()
+        case .almost: hollow(from: 13.6); Self.circle(5.2, 10.8, 1.1).fill(); water(4.4, 2.6, 2)
+        case .connected:
+            body.fill(); water(4.8, 4.4, 2.8)
+            Self.erase { Self.circle(5, 10.6, 1.2).fill(); Self.stroke(Self.shape((1, 13), close: false) { $0.quad(6.8, 13.2, by: 4.4, 15) }, 1.1) }
+        case .error:
+            Self.moved(turn: 180, around: (10, 10)) {
+                Self.moved(down: 1) { body.fill(); Self.erase { Self.cross(5.4, 11, 1.5, 1.4) } }
+            }
+        case .scanning: body.fill(); Self.erase { Self.circle(5.6, 10.8, 3).fill() }; Self.circle(4.6, 10.8, 1.4).fill()
         }
     }
 

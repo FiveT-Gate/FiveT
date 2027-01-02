@@ -540,6 +540,7 @@ final class MCPServer: ObservableObject {
         get_settings and set_settings read and change the switches (kill switch, Anti Ban, Block Ads and Trackers, Bypass Iranian Websites, Open Some Filtered Sites Directly, Detailed log, which VPNs take part in Smart Connect); set_network_rule says what FiveT does by itself on a network; get_data_usage tells how much data each VPN carried; unblock_internet lifts a kill switch block; export_settings and import_settings write and read a .fivet backup file (all connections and settings). These protect the user's privacy: change only what they asked for. Lowering protection (kill switch off, Anti Ban off, Block Ads and Trackers off, Bypass Iranian Websites on, Open Some Filtered Sites Directly on, unblock_internet) makes FiveT ask the user in a dialog on the Mac; if they decline, nothing changes.
         smart_connect picks the best VPN for what the user wants to do (calls, gaming, YouTube, streaming, download, upload, chatbots, developer work, office work, social apps, or any sites they name) by testing every VPN switched on in Smart Connect, and connects it; connect=false only ranks them. It also brings up the Forti connections and NetBird switched on under "Company" (never tested or used for the internet).
         Passwords and one-time-code secrets are never returned in a reply: the backup file holds them, encrypted so only FiveT can read it, so export_settings and import_settings always ask the user in a dialog on the Mac first.
+        Side lines are for a script that has to leave through several servers at once while the Mac stays as it is: list_servers shows the servers of one V2Ray or Outline connection, open_side_lines opens a local HTTP proxy through each (up to \(SideLines.most) at once), list_side_lines tells which still answer, close_side_lines ends them. They never change the Mac's VPN, routes or DNS and ask nothing. Close them when the job is done.
         """
 
     private func handle(method: String, params: [String: Any], session: MCPClientSession) throws -> [String: Any] {
@@ -719,16 +720,16 @@ enum MCPTools {
              ],
              required: ["url"],
              readOnly: true),
-    ]
+    ] + sideLineTools
 
-    private static func tool(_ name: String, _ description: String,
+    static func tool(_ name: String, _ description: String,
                              properties: [String: Any] = [:], required: [String] = [],
-                             readOnly: Bool = false, destructive: Bool = false) -> [String: Any] {
+                             readOnly: Bool = false, destructive: Bool = false, idempotent: Bool = true) -> [String: Any] {
         var schema: [String: Any] = ["type": "object", "properties": properties, "additionalProperties": false]
         if !required.isEmpty { schema["required"] = required }
         let annotations: [String: Any] = readOnly
             ? ["readOnlyHint": true, "openWorldHint": false]
-            : ["readOnlyHint": false, "destructiveHint": destructive, "idempotentHint": true, "openWorldHint": false]
+            : ["readOnlyHint": false, "destructiveHint": destructive, "idempotentHint": idempotent, "openWorldHint": false]
         return ["name": name, "description": description, "inputSchema": schema, "annotations": annotations]
     }
 
@@ -1066,6 +1067,7 @@ enum MCPTools {
             return result(r, isError: r["error"] != nil)
 
         default:
+            if let r = try sideLines(name, args) { return r }
             throw RPCError(-32602, "Unknown tool: \(name)")
         }
     }
@@ -1351,7 +1353,7 @@ enum MCPTools {
         return d
     }
 
-    private static func intArg(_ v: Any?) -> Int? {
+    static func intArg(_ v: Any?) -> Int? {
         if let i = v as? Int { return i }
         if let d = v as? Double { return Int(d) }
         if let s = v as? String { return Int(s) }

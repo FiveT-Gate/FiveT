@@ -113,6 +113,9 @@ final class TunnelDNS: @unchecked Sendable {
 
     // MARK: Proof (from any other thread)
 
+    /// The last VPN that came up needed its DNS set the tunnel way.
+    var wasToBlame: Bool { queue.sync { blamed > 0 } }
+
     /// Does the network way work on this Mac? Shown by `works`, a check that looks names up. Until it has been shown on this
     /// network, a VPN that fails its check gets one more the tunnel way: only when that one passes was the network way to blame.
     /// Returns whether the VPN works. `last`: no other try follows.
